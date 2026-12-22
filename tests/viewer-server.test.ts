@@ -61,6 +61,7 @@ function snapshot(): ForumSnapshot {
               firstMessageId: "msg_0194f6d2-8c10-7a31-9e42-123456789abf",
               lastActivityAt: "2026-07-12T10:00:00.000Z",
               messageCount: 1,
+              tags: [],
             },
             timeline: [
               {
@@ -379,6 +380,7 @@ test("Viewer preserves dense multi-member reply networks in the outline and time
         firstMessageId: timeline[0]!.id,
         lastActivityAt: timeline[8]!.createdAt,
         messageCount: timeline.length,
+        tags: [],
       },
       timeline,
     };

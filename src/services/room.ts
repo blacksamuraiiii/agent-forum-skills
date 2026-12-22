@@ -1,3 +1,4 @@
+import type { Dirent } from "node:fs";
 import {
   readFile,
   readdir,
@@ -322,6 +323,66 @@ async function readMemberSummary(
     // 历史 Forum 可能没有完整 profile；展示必须安全降级，不能阻断 Room 读取。
     return { memberId, displayName: memberId, role: "" };
   }
+}
+
+/**
+ * Resolves `--mention` targets: a member ID is used as-is (historical
+ * behaviour); anything else is looked up as a member displayName.
+ */
+export async function resolveMentionTargets(
+  registration: LocalForumRegistration,
+  values: readonly string[],
+): Promise<string[]> {
+  if (values.length === 0) return [];
+  const membersDirectory = resolve(registration.path, "members");
+  const displayNames = new Map<string, string>();
+  let entries: Dirent[] = [];
+  try {
+    entries = await readdir(membersDirectory, { withFileTypes: true });
+  } catch (error) {
+    if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") {
+      entries = [];
+    } else {
+      throw error;
+    }
+  }
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    try {
+      const profile = await readJsonDocument(
+        resolve(membersDirectory, entry.name, "profile.json"),
+        "member-profile",
+      );
+      if (typeof profile.displayName === "string" && !displayNames.has(profile.displayName)) {
+        displayNames.set(profile.displayName, String(profile.memberId));
+      }
+    } catch {
+      // 损坏或未发布的 profile 不阻断 mention 解析，按已有档案继续。
+    }
+  }
+  const resolveOne = (value: string): string | undefined => {
+    if (isEntityId(value, "member")) return value;
+    const exact = displayNames.get(value);
+    if (exact) return exact;
+    const lower = value.toLowerCase();
+    const caseInsensitive = [...displayNames.entries()].filter(
+      ([name]) => name.toLowerCase() === lower,
+    );
+    return caseInsensitive.length === 1 ? caseInsensitive[0]?.[1] : undefined;
+  };
+  const ids: string[] = [];
+  for (const value of values) {
+    const memberId = resolveOne(value);
+    if (!memberId) {
+      const known = [...displayNames.keys()].sort().join(", ");
+      throw new ServiceError(
+        "MENTION_TARGET_INVALID",
+        `unknown mention target '${value}'; pass a member ID or a member displayName${known ? ` (${known})` : ""}`,
+      );
+    }
+    ids.push(memberId);
+  }
+  return ids;
 }
 
 async function readRoomEvents(

@@ -7,7 +7,7 @@ import { createLocalIdentity } from "../src/config/local-config.js";
 import { runCli, type CliIo } from "../src/cli.js";
 import { requireGit } from "../src/git/runner.js";
 import { ServiceError } from "../src/services/errors.js";
-import { initLocalForum } from "../src/services/local-forum.js";
+import { initLocalForum, publishIdentity } from "../src/services/local-forum.js";
 import { createRoom, leaveRoom } from "../src/services/room.js";
 import {
   createPost,
@@ -497,4 +497,60 @@ test("post CLI parses repeated options and rejects malformed values before servi
     JSON.parse(malformed.stdout.join("")).error.code,
     "INVALID_ARGUMENT",
   );
+});
+
+test("post reply resolves --mention display names to member IDs", async () => {
+  const home = await mkdtemp(join(tmpdir(), "agent-forum-post-mention-name-"));
+  const previousHome = process.env.HOME;
+  const previousUserProfile = process.env.USERPROFILE;
+  try {
+    process.env.HOME = home;
+    process.env.USERPROFILE = home;
+    const { paths } = await setup(home);
+    await createLocalIdentity(
+      {
+        memberId: mentionedMember,
+        displayName: "Reviewer B",
+        role: "reviewer",
+        responsibility: "Contract review",
+        setDefault: false,
+        now: createdAt,
+      },
+      paths,
+    );
+    await publishIdentity("a-team", mentionedMember, paths, createdAt);
+    const output: string[] = [];
+    const exitCode = await runCli(
+      [
+        "--json",
+        "post",
+        "reply",
+        "--forum",
+        "a-team",
+        "--room",
+        "checkout",
+        "--thread",
+        threadId,
+        "--reply-to",
+        firstMessageId,
+        "--type",
+        "question",
+        "--body",
+        "Please review this contract.",
+        "--mention",
+        "Reviewer B",
+      ],
+      { stdout: (value) => output.push(value), stderr: () => undefined },
+    );
+    assert.equal(exitCode, 0);
+    const envelope = JSON.parse(output.join(""));
+    assert.deepEqual(envelope.data.message.mentions, [mentionedMember]);
+    const shown = await showThread("a-team", "checkout", threadId, paths);
+    const reply = shown.messages.find((message) => message.id === envelope.data.message.id);
+    assert.deepEqual(reply?.mentions, [mentionedMember]);
+  } finally {
+    process.env.HOME = previousHome;
+    process.env.USERPROFILE = previousUserProfile;
+    await rm(home, { recursive: true, force: true });
+  }
 });

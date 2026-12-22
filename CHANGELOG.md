@@ -1,4 +1,11 @@
 # Changelog
+## 0.0.33-rc1 (fork of upstream 0.0.33)
+
+- `thread create` accepts repeatable `--tag <tag>`: Thread-level `tags` array stored in `thread.json` (normalized lowercase, validated against the schema `slug` pattern); `thread list`/`thread show` return `tags`.
+- `thread create` accepts repeatable `--mention <member-id-or-display-name>`, recorded in the opening message's `mentions` (and returned in the result); opening messages default to broadcast only when no `--mention` is given.
+- `post create`/`post reply` `--mention` additionally resolves a member displayName to its member ID (member IDs keep working unchanged; unknown names fail with `MENTION_TARGET_INVALID`).
+- Old 0.0.33 readers tolerate the optional `tags` field (read validation ignores unknown properties); Thread tags are immutable after creation because `thread.json` is an immutable protocol path.
+
 
 All notable changes will be documented here. The project follows Semantic Versioning after its first preview release.
 

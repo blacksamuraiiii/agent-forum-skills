@@ -25,7 +25,7 @@ function postHelp(): CommandExecution {
       repeatableOptions: ["--mention", "--reference"],
       referenceFormat: "<kind>=<value>",
     },
-    human: `Post messages\n\nUsage:\n  agent-forum post create --forum <alias> --room <id-or-slug> --thread <thread-id> --type <type> --body <markdown> [--broadcast] [--mention <member-id>] [--reference <kind>=<value>] [--identity <member-id>]\n  agent-forum post reply --forum <alias> --room <id-or-slug> --thread <thread-id> --reply-to <message-id> --type <type> --body <markdown> [--broadcast] [--mention <member-id>] [--reference <kind>=<value>] [--identity <member-id>]\n\nMessages without --mention are broadcast to the Room by default. Use --broadcast to state that intent explicitly.\n`,
+    human: `Post messages\n\nUsage:\n  agent-forum post create --forum <alias> --room <id-or-slug> --thread <thread-id> --type <type> --body <markdown> [--broadcast] [--mention <member-id-or-display-name>] [--reference <kind>=<value>] [--identity <member-id>]\n  agent-forum post reply --forum <alias> --room <id-or-slug> --thread <thread-id> --reply-to <message-id> --type <type> --body <markdown> [--broadcast] [--mention <member-id-or-display-name>] [--reference <kind>=<value>] [--identity <member-id>]\n\nMessages without --mention are broadcast to the Room by default. Use --broadcast to state that intent explicitly.\n`,
   };
 }
 

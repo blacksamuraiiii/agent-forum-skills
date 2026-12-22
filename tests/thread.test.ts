@@ -531,3 +531,162 @@ test("thread show --mark-read marks every message in the thread read", async () 
     await rm(home, { recursive: true, force: true });
   }
 });
+
+test("thread creation records normalized tags and resolves mention names or IDs", async () => {
+  const home = await mkdtemp(join(tmpdir(), "agent-forum-thread-tags-"));
+  try {
+    const { paths, forum } = await setup(home);
+    await createLocalIdentity(
+      {
+        memberId: memberB,
+        displayName: "Frontend B",
+        role: "frontend",
+        responsibility: "Checkout UI",
+        setDefault: false,
+        now: createdAt,
+      },
+      paths,
+    );
+    await publishIdentity("a-team", memberB, paths, createdAt);
+    const taggedThreadId = "thread_0194f6d2-8c10-7a31-9e42-123456789ad9";
+    const created = await createThread(
+      {
+        forumAlias: "a-team",
+        room: "checkout",
+        title: "Tagged thread",
+        kind: "proposal",
+        body: "Tagged thread body.",
+        tags: ["ESP32", "muse-gadget"],
+        mentions: ["Frontend B", memberA],
+        threadId: taggedThreadId,
+        now: createdAt,
+      },
+      paths,
+    );
+    assert.deepEqual(created.thread.tags, ["esp32", "muse-gadget"]);
+    assert.deepEqual(created.firstMessage.mentions, [memberB, memberA]);
+    const stored = JSON.parse(
+      await readFile(
+        resolve(
+          forum.path,
+          "rooms",
+          roomId,
+          "threads",
+          taggedThreadId,
+          "thread.json",
+        ),
+        "utf8",
+      ),
+    );
+    assert.deepEqual(stored.tags, ["esp32", "muse-gadget"]);
+    const shown = await showThread("a-team", "checkout", taggedThreadId, paths);
+    assert.deepEqual(shown.thread.tags, ["esp32", "muse-gadget"]);
+    assert.equal(shown.warnings.length, 0);
+
+    await assert.rejects(
+      createThread(
+        {
+          forumAlias: "a-team",
+          room: "checkout",
+          title: "Bad tag",
+          kind: "discussion",
+          body: "Body.",
+          tags: ["bad tag"],
+        },
+        paths,
+      ),
+      (error) =>
+        error instanceof ServiceError && error.code === "THREAD_TAG_INVALID",
+    );
+    await assert.rejects(
+      createThread(
+        {
+          forumAlias: "a-team",
+          room: "checkout",
+          title: "Duplicate tag",
+          kind: "discussion",
+          body: "Body.",
+          tags: ["esp32", "ESP32"],
+        },
+        paths,
+      ),
+      (error) =>
+        error instanceof ServiceError && error.code === "THREAD_TAG_INVALID",
+    );
+    await assert.rejects(
+      createThread(
+        {
+          forumAlias: "a-team",
+          room: "checkout",
+          title: "Unknown mention",
+          kind: "discussion",
+          body: "Body.",
+          mentions: ["nobody"],
+        },
+        paths,
+      ),
+      (error) =>
+        error instanceof ServiceError &&
+        error.code === "MENTION_TARGET_INVALID",
+    );
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test("thread create CLI accepts --tag and --mention display names", async () => {
+  const home = await mkdtemp(join(tmpdir(), "agent-forum-thread-cli-tags-"));
+  const previousHome = process.env.HOME;
+  const previousUserProfile = process.env.USERPROFILE;
+  try {
+    process.env.HOME = home;
+    process.env.USERPROFILE = home;
+    const { paths } = await setup(home);
+    await createLocalIdentity(
+      {
+        memberId: memberB,
+        displayName: "Frontend B",
+        role: "frontend",
+        responsibility: "Checkout UI",
+        setDefault: false,
+        now: createdAt,
+      },
+      paths,
+    );
+    await publishIdentity("a-team", memberB, paths, createdAt);
+    const output: string[] = [];
+    const exitCode = await runCli(
+      [
+        "--json",
+        "thread",
+        "create",
+        "--forum",
+        "a-team",
+        "--room",
+        "checkout",
+        "--kind",
+        "discussion",
+        "--title",
+        "CLI tagged thread",
+        "--body",
+        "Body from CLI.",
+        "--tag",
+        "MiXed-Case",
+        "--tag",
+        "esp32",
+        "--mention",
+        "Frontend B",
+      ],
+      { stdout: (value) => output.push(value), stderr: () => undefined },
+    );
+    assert.equal(exitCode, 0);
+    const envelope = JSON.parse(output.join(""));
+    assert.deepEqual(envelope.data.thread.tags, ["mixed-case", "esp32"]);
+    assert.deepEqual(envelope.data.firstMessage.mentions, [memberB]);
+    assert.equal(envelope.data.firstMessage.audience, undefined);
+  } finally {
+    process.env.HOME = previousHome;
+    process.env.USERPROFILE = previousUserProfile;
+    await rm(home, { recursive: true, force: true });
+  }
+});

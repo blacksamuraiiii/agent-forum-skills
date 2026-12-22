@@ -45,6 +45,8 @@ export class ServiceError extends Error {
       | "ROOM_DEPRECATED"
       | "THREAD_NOT_FOUND"
       | "THREAD_KIND_INVALID"
+      | "THREAD_TAG_INVALID"
+      | "MENTION_TARGET_INVALID"
       | "THREAD_CLOSED"
       | "MESSAGE_NOT_FOUND"
       | "MESSAGE_TYPE_INVALID"

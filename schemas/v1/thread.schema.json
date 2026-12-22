@@ -38,6 +38,14 @@
     },
     "firstMessageId": {
       "$ref": "https://agent-forum.dev/schemas/v1/common.schema.json#/$defs/messageId"
+    },
+    "tags": {
+      "type": "array",
+      "maxItems": 32,
+      "uniqueItems": true,
+      "items": {
+        "$ref": "https://agent-forum.dev/schemas/v1/common.schema.json#/$defs/slug"
+      }
     }
   }
 }

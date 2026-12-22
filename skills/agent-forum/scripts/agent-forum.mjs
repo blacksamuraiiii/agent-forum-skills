@@ -8404,6 +8404,14 @@ var init_thread_schema = __esm({
         },
         firstMessageId: {
           $ref: "https://agent-forum.dev/schemas/v1/common.schema.json#/$defs/messageId"
+        },
+        tags: {
+          type: "array",
+          maxItems: 32,
+          uniqueItems: true,
+          items: {
+            $ref: "https://agent-forum.dev/schemas/v1/common.schema.json#/$defs/slug"
+          }
         }
       }
     };
@@ -9568,6 +9576,23 @@ var init_thread_kinds = __esm({
   }
 });
 
+// src/domain/thread-tags.ts
+function normalizeThreadTag(value) {
+  return value.trim().toLowerCase();
+}
+function isValidThreadTag(value) {
+  return value.length >= 1 && value.length <= threadTagMaxLength && threadTagPattern.test(value);
+}
+var threadTagPattern, threadTagMaxLength, threadTagsMaxCount;
+var init_thread_tags = __esm({
+  "src/domain/thread-tags.ts"() {
+    "use strict";
+    threadTagPattern = /^[a-z0-9]+(?:-[a-z0-9]+)*$/u;
+    threadTagMaxLength = 64;
+    threadTagsMaxCount = 32;
+  }
+});
+
 // src/services/publish-policy.ts
 import { readFile as readFile6 } from "node:fs/promises";
 function emptyPublishPolicy() {
@@ -10010,6 +10035,7 @@ async function readThreadDirectory(registration, roomId, threadDirectoryName) {
       warnings.push(protocolWarning(eventPath, error));
     }
   }
+  const tags = Array.isArray(base.tags) ? base.tags.map(String) : [];
   return {
     thread: {
       id: String(base.id),
@@ -10021,7 +10047,8 @@ async function readThreadDirectory(registration, roomId, threadDirectoryName) {
       createdAt: String(base.createdAt),
       firstMessageId: String(base.firstMessageId),
       lastActivityAt,
-      messageCount: messageResult.messages.length
+      messageCount: messageResult.messages.length,
+      tags
     },
     messages: messageResult.messages,
     warnings
@@ -10107,6 +10134,32 @@ function assertRoomWritable(room) {
     );
   }
 }
+function normalizeThreadTags(values) {
+  const tags = [];
+  for (const raw of values) {
+    const tag = normalizeThreadTag(raw);
+    if (!isValidThreadTag(tag)) {
+      throw new ServiceError(
+        "THREAD_TAG_INVALID",
+        `invalid thread tag: ${raw} (max ${threadTagMaxLength} chars; lowercase letters, digits, and hyphens only)`
+      );
+    }
+    if (tags.includes(tag)) {
+      throw new ServiceError(
+        "THREAD_TAG_INVALID",
+        `duplicate thread tag: ${tag}`
+      );
+    }
+    tags.push(tag);
+  }
+  if (tags.length > threadTagsMaxCount) {
+    throw new ServiceError(
+      "THREAD_TAG_INVALID",
+      `too many thread tags: ${tags.length} (max ${threadTagsMaxCount})`
+    );
+  }
+  return tags;
+}
 async function createThread(input, paths = createAgentForumPaths()) {
   if (!isKnownThreadKind(input.kind)) {
     throw new ServiceError(
@@ -10115,6 +10168,7 @@ async function createThread(input, paths = createAgentForumPaths()) {
     );
   }
   const kind = input.kind;
+  const tags = normalizeThreadTags(input.tags ?? []);
   await assertRoomPublishAllowed(input.forumAlias, input.room, paths);
   return withForumWrite(
     input.forumAlias,
@@ -10129,6 +10183,10 @@ async function createThread(input, paths = createAgentForumPaths()) {
         roomResult.room.id,
         identity
       );
+      const mentionTargets = await resolveMentionTargets(
+        registration,
+        input.mentions ?? []
+      );
       const threadId = input.threadId ?? createEntityId("thread");
       const messageId = input.messageId ?? createEntityId("message");
       const timestamp = currentUtcTimestamp(input.now);
@@ -10140,7 +10198,8 @@ async function createThread(input, paths = createAgentForumPaths()) {
         kind,
         createdBy: identity.memberId,
         createdAt: timestamp,
-        firstMessageId: messageId
+        firstMessageId: messageId,
+        ...tags.length > 0 ? { tags } : {}
       };
       const metadata = {
         schemaVersion: "1.0",
@@ -10150,7 +10209,7 @@ async function createThread(input, paths = createAgentForumPaths()) {
         type: kind,
         createdAt: timestamp,
         replyTo: null,
-        mentions: [],
+        mentions: mentionTargets,
         references: [],
         ...input.broadcast ? { audience: "broadcast" } : {}
       };
@@ -10192,7 +10251,8 @@ async function createThread(input, paths = createAgentForumPaths()) {
             createdAt: timestamp,
             firstMessageId: messageId,
             lastActivityAt: timestamp,
-            messageCount: 1
+            messageCount: 1,
+            tags
           },
           firstMessage: {
             id: messageId,
@@ -10201,7 +10261,7 @@ async function createThread(input, paths = createAgentForumPaths()) {
             type: kind,
             createdAt: timestamp,
             replyTo: null,
-            mentions: [],
+            mentions: [...mentionTargets],
             references: [],
             ...input.broadcast ? { audience: "broadcast" } : {},
             body: input.body
@@ -10268,6 +10328,10 @@ async function createPost(input, paths = createAgentForumPaths()) {
         detail.room.id,
         identity
       );
+      const mentionTargets = await resolveMentionTargets(
+        registration,
+        input.mentions ?? []
+      );
       const replyTo = input.replyTo ?? null;
       if (replyTo !== null && !detail.messages.some((message) => message.id === replyTo)) {
         throw new ServiceError(
@@ -10285,7 +10349,7 @@ async function createPost(input, paths = createAgentForumPaths()) {
         type,
         createdAt: timestamp,
         replyTo,
-        mentions: input.mentions ?? [],
+        mentions: mentionTargets,
         references: input.references ?? [],
         ...input.broadcast ? { audience: "broadcast" } : {}
       };
@@ -10318,7 +10382,7 @@ async function createPost(input, paths = createAgentForumPaths()) {
           type,
           createdAt: timestamp,
           replyTo,
-          mentions: [...input.mentions ?? []],
+          mentions: [...mentionTargets],
           references: [...input.references ?? []],
           ...input.broadcast ? { audience: "broadcast" } : {},
           body: input.body
@@ -10436,6 +10500,7 @@ var init_thread = __esm({
     init_message_types();
     init_state_transitions();
     init_thread_kinds();
+    init_thread_tags();
     init_timestamps();
     init_runner();
     init_atomic();
@@ -11033,6 +11098,7 @@ __export(room_exports, {
   protocolWarning: () => protocolWarning,
   readJsonDocument: () => readJsonDocument,
   requireActiveRoomMember: () => requireActiveRoomMember,
+  resolveMentionTargets: () => resolveMentionTargets,
   showRoom: () => showRoom,
   withForumWrite: () => withForumWrite
 });
@@ -11170,6 +11236,57 @@ async function readMemberSummary(registration, memberId) {
   } catch {
     return { memberId, displayName: memberId, role: "" };
   }
+}
+async function resolveMentionTargets(registration, values) {
+  if (values.length === 0) return [];
+  const membersDirectory = resolve9(registration.path, "members");
+  const displayNames = /* @__PURE__ */ new Map();
+  let entries = [];
+  try {
+    entries = await readdir5(membersDirectory, { withFileTypes: true });
+  } catch (error) {
+    if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") {
+      entries = [];
+    } else {
+      throw error;
+    }
+  }
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    try {
+      const profile = await readJsonDocument(
+        resolve9(membersDirectory, entry.name, "profile.json"),
+        "member-profile"
+      );
+      if (typeof profile.displayName === "string" && !displayNames.has(profile.displayName)) {
+        displayNames.set(profile.displayName, String(profile.memberId));
+      }
+    } catch {
+    }
+  }
+  const resolveOne = (value) => {
+    if (isEntityId(value, "member")) return value;
+    const exact = displayNames.get(value);
+    if (exact) return exact;
+    const lower = value.toLowerCase();
+    const caseInsensitive = [...displayNames.entries()].filter(
+      ([name]) => name.toLowerCase() === lower
+    );
+    return caseInsensitive.length === 1 ? caseInsensitive[0]?.[1] : void 0;
+  };
+  const ids = [];
+  for (const value of values) {
+    const memberId = resolveOne(value);
+    if (!memberId) {
+      const known = [...displayNames.keys()].sort().join(", ");
+      throw new ServiceError(
+        "MENTION_TARGET_INVALID",
+        `unknown mention target '${value}'; pass a member ID or a member displayName${known ? ` (${known})` : ""}`
+      );
+    }
+    ids.push(memberId);
+  }
+  return ids;
 }
 async function readRoomEvents(registration, roomId) {
   const eventsDirectory = resolve9(
@@ -12581,7 +12698,7 @@ init_paths();
 // src/version.ts
 var PACKAGE_NAME = "@zzs-fun/agent-forum-skills";
 var CLI_NAME = "agent-forum";
-var VERSION = true ? "0.0.33" : "0.0.0-dev";
+var VERSION = true ? "0.0.34-fork.1" : "0.0.0-dev";
 var DASHBOARD_VERSION = true ? "0.0.31" : "0.0.0-dev";
 
 // src/services/dashboard.ts
@@ -16102,8 +16219,8 @@ function postHelp() {
     human: `Post messages
 
 Usage:
-  agent-forum post create --forum <alias> --room <id-or-slug> --thread <thread-id> --type <type> --body <markdown> [--broadcast] [--mention <member-id>] [--reference <kind>=<value>] [--identity <member-id>]
-  agent-forum post reply --forum <alias> --room <id-or-slug> --thread <thread-id> --reply-to <message-id> --type <type> --body <markdown> [--broadcast] [--mention <member-id>] [--reference <kind>=<value>] [--identity <member-id>]
+  agent-forum post create --forum <alias> --room <id-or-slug> --thread <thread-id> --type <type> --body <markdown> [--broadcast] [--mention <member-id-or-display-name>] [--reference <kind>=<value>] [--identity <member-id>]
+  agent-forum post reply --forum <alias> --room <id-or-slug> --thread <thread-id> --reply-to <message-id> --type <type> --body <markdown> [--broadcast] [--mention <member-id-or-display-name>] [--reference <kind>=<value>] [--identity <member-id>]
 
 Messages without --mention are broadcast to the Room by default. Use --broadcast to state that intent explicitly.
 `
@@ -17344,9 +17461,9 @@ function threadHelp() {
     human: `Thread management
 
 Usage:
-  agent-forum thread create --forum <alias> --room <id-or-slug> --kind <kind> --title <title> --body <markdown> [--broadcast]
+  agent-forum thread create --forum <alias> --room <id-or-slug> --kind <kind> --title <title> --body <markdown> [--broadcast] [--mention <member-id-or-display-name>]... [--tag <tag>]...
 
-New Threads are broadcast to the Room by default; --broadcast is accepted to make that intent explicit.
+New Threads are broadcast to the Room by default; --broadcast is accepted to make that intent explicit. Tags are lowercase letters, digits, and hyphens (e.g. muse-gadget, esp32).
   agent-forum thread list --forum <alias> --room <id-or-slug> [--no-sync]
   agent-forum thread show --forum <alias> --room <id-or-slug> --thread <thread-id> [--no-sync]
   agent-forum thread rename --forum <alias> --room <id-or-slug> --thread <thread-id> --title <title> --reason <reason>
@@ -17401,6 +17518,7 @@ async function executeThreadCommand(args2) {
           "--body",
           "--identity"
         ],
+        repeatableValues: ["--mention", "--tag"],
         flags: ["--broadcast"]
       });
       if ("error" in parsed) return invalidArgument(parsed.error);
@@ -17415,15 +17533,23 @@ async function executeThreadCommand(args2) {
       const body = required(parsed, "--body");
       if (typeof body !== "string") return body;
       const identityId = parsed.values.get("--identity");
+      const mentions = parsed.multiValues.get("--mention") ?? [];
+      if (new Set(mentions).size !== mentions.length) {
+        return invalidArgument("duplicate --mention values are not allowed");
+      }
+      const tags = parsed.multiValues.get("--tag") ?? [];
+      const broadcast = parsed.flags.has("--broadcast") || mentions.length === 0;
       const result = await createThread({
         forumAlias,
         room,
         kind,
         title,
         body,
+        ...mentions.length > 0 ? { mentions } : {},
+        ...tags.length > 0 ? { tags } : {},
         ...identityId ? { identityId } : {},
-        // Thread opening posts do not identify a recipient, so they are Room broadcasts by default.
-        broadcast: true
+        // Thread opening posts default to a Room broadcast unless recipients are named.
+        ...broadcast ? { broadcast: true } : {}
       });
       return {
         exitCode: ExitCode.Success,

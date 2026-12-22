@@ -19,6 +19,12 @@ import {
   isKnownThreadKind,
   type KnownThreadKind,
 } from "../domain/thread-kinds.js";
+import {
+  isValidThreadTag,
+  normalizeThreadTag,
+  threadTagMaxLength,
+  threadTagsMaxCount,
+} from "../domain/thread-tags.js";
 import { currentUtcTimestamp } from "../domain/timestamps.js";
 import { commitPaths, runGit } from "../git/runner.js";
 import {
@@ -39,6 +45,7 @@ import {
   protocolWarning,
   readJsonDocument,
   requireActiveRoomMember,
+  resolveMentionTargets,
   showRoom,
   withForumWrite,
   type ProtocolWarning,
@@ -69,6 +76,7 @@ export interface ThreadView {
   firstMessageId: string;
   lastActivityAt: string;
   messageCount: number;
+  tags: string[];
 }
 
 export interface ThreadListResult {
@@ -90,6 +98,8 @@ export interface CreateThreadInput {
   title: string;
   kind: KnownThreadKind | string;
   body: string;
+  tags?: string[];
+  mentions?: string[];
   identityId?: string;
   threadId?: string;
   messageId?: string;
@@ -480,6 +490,7 @@ async function readThreadDirectory(
     }
   }
 
+  const tags = Array.isArray(base.tags) ? base.tags.map(String) : [];
   return {
     thread: {
       id: String(base.id),
@@ -492,6 +503,7 @@ async function readThreadDirectory(
       firstMessageId: String(base.firstMessageId),
       lastActivityAt,
       messageCount: messageResult.messages.length,
+      tags,
     },
     messages: messageResult.messages,
     warnings,
@@ -591,6 +603,33 @@ function assertRoomWritable(room: RoomView): void {
   }
 }
 
+function normalizeThreadTags(values: readonly string[]): string[] {
+  const tags: string[] = [];
+  for (const raw of values) {
+    const tag = normalizeThreadTag(raw);
+    if (!isValidThreadTag(tag)) {
+      throw new ServiceError(
+        "THREAD_TAG_INVALID",
+        `invalid thread tag: ${raw} (max ${threadTagMaxLength} chars; lowercase letters, digits, and hyphens only)`,
+      );
+    }
+    if (tags.includes(tag)) {
+      throw new ServiceError(
+        "THREAD_TAG_INVALID",
+        `duplicate thread tag: ${tag}`,
+      );
+    }
+    tags.push(tag);
+  }
+  if (tags.length > threadTagsMaxCount) {
+    throw new ServiceError(
+      "THREAD_TAG_INVALID",
+      `too many thread tags: ${tags.length} (max ${threadTagsMaxCount})`,
+    );
+  }
+  return tags;
+}
+
 export async function createThread(
   input: CreateThreadInput,
   paths: AgentForumPaths = createAgentForumPaths(),
@@ -606,6 +645,7 @@ export async function createThread(
     );
   }
   const kind = input.kind;
+  const tags = normalizeThreadTags(input.tags ?? []);
   await assertRoomPublishAllowed(input.forumAlias, input.room, paths);
   return withForumWrite(
     input.forumAlias,
@@ -620,6 +660,10 @@ export async function createThread(
         roomResult.room.id,
         identity,
       );
+      const mentionTargets = await resolveMentionTargets(
+        registration,
+        input.mentions ?? [],
+      );
       const threadId = input.threadId ?? createEntityId("thread");
       const messageId = input.messageId ?? createEntityId("message");
       const timestamp = currentUtcTimestamp(input.now);
@@ -632,6 +676,7 @@ export async function createThread(
         createdBy: identity.memberId,
         createdAt: timestamp,
         firstMessageId: messageId,
+        ...(tags.length > 0 ? { tags } : {}),
       };
       const metadata = {
         schemaVersion: "1.0",
@@ -641,7 +686,7 @@ export async function createThread(
         type: kind,
         createdAt: timestamp,
         replyTo: null,
-        mentions: [],
+        mentions: mentionTargets,
         references: [],
         ...(input.broadcast ? { audience: "broadcast" } : {}),
       };
@@ -684,6 +729,7 @@ export async function createThread(
             firstMessageId: messageId,
             lastActivityAt: timestamp,
             messageCount: 1,
+            tags,
           },
           firstMessage: {
             id: messageId,
@@ -692,7 +738,7 @@ export async function createThread(
             type: kind,
             createdAt: timestamp,
             replyTo: null,
-            mentions: [],
+            mentions: [...mentionTargets],
             references: [],
             ...(input.broadcast ? { audience: "broadcast" as const } : {}),
             body: input.body,
@@ -772,6 +818,10 @@ export async function createPost(
         detail.room.id,
         identity,
       );
+      const mentionTargets = await resolveMentionTargets(
+        registration,
+        input.mentions ?? [],
+      );
       const replyTo = input.replyTo ?? null;
       if (
         replyTo !== null &&
@@ -793,7 +843,7 @@ export async function createPost(
         type,
         createdAt: timestamp,
         replyTo,
-        mentions: input.mentions ?? [],
+        mentions: mentionTargets,
         references: input.references ?? [],
         ...(input.broadcast ? { audience: "broadcast" } : {}),
       };
@@ -826,7 +876,7 @@ export async function createPost(
           type,
           createdAt: timestamp,
           replyTo,
-          mentions: [...(input.mentions ?? [])],
+          mentions: [...mentionTargets],
           references: [...(input.references ?? [])],
           ...(input.broadcast ? { audience: "broadcast" as const } : {}),
           body: input.body,
