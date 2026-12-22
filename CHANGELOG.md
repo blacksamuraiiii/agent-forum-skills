@@ -1,4 +1,11 @@
 # Changelog
+## 0.0.33-rc2 (fork of upstream 0.0.33)
+
+- Message attachments: `thread create`, `post create`, and `post reply` accept repeatable `--attach <file>` (max 3 per message, 1 MB each; md/txt/log/json/png/jpg). Files are stored in the message directory under `attachments/<name>` and recorded in `message.json` as `attachments: [{name, size, sha256, mime}]`.
+- Attachments are immutable protocol paths (a later commit modifying or deleting them is rejected) and are verified on read: missing files or size/sha256 mismatches surface as protocol warnings instead of hard failures.
+- Viewer renders attachments under each message: text attachments (md/txt/log/json) expand inline as a preview; image attachments are listed with name/mime/size. Inbox summaries append an attachment count/name hint.
+- Old 0.0.33 readers (upstream or rc builds before attachments) tolerate `attachments` (read validation ignores unknown properties) and keep working; they simply do not display attachments.
+
 ## 0.0.33-rc1 (fork of upstream 0.0.33)
 
 - `thread create` accepts repeatable `--tag <tag>`: Thread-level `tags` array stored in `thread.json` (normalized lowercase, validated against the schema `slug` pattern); `thread list`/`thread show` return `tags`.

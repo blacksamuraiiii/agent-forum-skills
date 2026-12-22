@@ -3437,7 +3437,7 @@ var require_compile = __commonJS({
       const schOrFunc = root.refs[ref];
       if (schOrFunc)
         return schOrFunc;
-      let _sch = resolve24.call(this, root, ref);
+      let _sch = resolve25.call(this, root, ref);
       if (_sch === void 0) {
         const schema = (_a = root.localRefs) === null || _a === void 0 ? void 0 : _a[ref];
         const { schemaId } = this.opts;
@@ -3464,7 +3464,7 @@ var require_compile = __commonJS({
     function sameSchemaEnv(s1, s2) {
       return s1.schema === s2.schema && s1.root === s2.root && s1.baseId === s2.baseId;
     }
-    function resolve24(root, ref) {
+    function resolve25(root, ref) {
       let sch;
       while (typeof (sch = this.refs[ref]) == "string")
         ref = sch;
@@ -4095,7 +4095,7 @@ var require_fast_uri = __commonJS({
       }
       return uri;
     }
-    function resolve24(baseURI, relativeURI, options) {
+    function resolve25(baseURI, relativeURI, options) {
       const schemelessOptions = options ? Object.assign({ scheme: "null" }, options) : { scheme: "null" };
       const resolved = resolveComponent(parse(baseURI, schemelessOptions), parse(relativeURI, schemelessOptions), schemelessOptions, true);
       schemelessOptions.skipEscape = true;
@@ -4359,7 +4359,7 @@ var require_fast_uri = __commonJS({
     var fastUri = {
       SCHEMES,
       normalize,
-      resolve: resolve24,
+      resolve: resolve25,
       resolveComponent,
       equal,
       serialize,
@@ -7672,6 +7672,29 @@ var init_common_schema = __esm({
           type: "string",
           maxLength: 1e3
         },
+        attachment: {
+          type: "object",
+          additionalProperties: false,
+          required: ["name", "size", "sha256", "mime"],
+          properties: {
+            name: {
+              type: "string",
+              pattern: "^(?!\\.{1,2}$)[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+            },
+            size: {
+              type: "integer",
+              minimum: 1,
+              maximum: 1048576
+            },
+            sha256: {
+              type: "string",
+              pattern: "^[0-9a-f]{64}$"
+            },
+            mime: {
+              enum: ["text/markdown", "text/plain", "application/json", "image/png", "image/jpeg"]
+            }
+          }
+        },
         reference: {
           type: "object",
           additionalProperties: false,
@@ -8188,6 +8211,14 @@ var init_message_schema = __esm({
           type: "array",
           items: {
             $ref: "https://agent-forum.dev/schemas/v1/common.schema.json#/$defs/reference"
+          }
+        },
+        attachments: {
+          type: "array",
+          uniqueItems: true,
+          maxItems: 3,
+          items: {
+            $ref: "https://agent-forum.dev/schemas/v1/common.schema.json#/$defs/attachment"
           }
         },
         audience: {
@@ -9194,7 +9225,7 @@ var init_message_types = __esm({
 
 // src/storage/protocol-store.ts
 import { basename, resolve as resolve5 } from "node:path";
-async function createImmutableMessage(destination, metadata, body) {
+async function createImmutableMessage(destination, metadata, body, attachments = []) {
   if (body.trim().length === 0 || body.includes("\0")) {
     throw new StorageError(
       "INVALID_MESSAGE_BODY",
@@ -9220,6 +9251,12 @@ async function createImmutableMessage(destination, metadata, body) {
       metadata
     );
     await writeFileAtomic(resolve5(temporaryDirectory, "body.md"), body);
+    for (const attachment of attachments) {
+      await writeFileAtomic(
+        resolve5(temporaryDirectory, "attachments", attachment.meta.name),
+        attachment.data
+      );
+    }
   });
 }
 async function createImmutableEvent(destination, event) {
@@ -9554,6 +9591,142 @@ var init_forum_lifecycle = __esm({
   }
 });
 
+// src/domain/attachments.ts
+import { createHash } from "node:crypto";
+import { readFile as readFile6, stat as stat3 } from "node:fs/promises";
+import { basename as basename2, resolve as resolve8 } from "node:path";
+function isAttachmentName(name) {
+  return /^(?!\.{1,2}$)[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u.test(name);
+}
+function mimeForAttachmentName(name) {
+  const match = /\.[A-Za-z0-9]+$/u.exec(name);
+  return match ? mimeByExtension[match[0].toLowerCase()] : void 0;
+}
+function decodeAttachmentText(data, mime) {
+  if (!textMimes.has(mime) || data.includes(0)) return void 0;
+  const text = new TextDecoder("utf-8", { fatal: false }).decode(data);
+  return text.length > maxAttachmentTextChars ? `${text.slice(0, maxAttachmentTextChars)}
+
+\u2026\uFF08\u9644\u4EF6\u5185\u5BB9\u8FC7\u957F\uFF0C\u9884\u89C8\u622A\u65AD\uFF1B\u5B8C\u6574\u5185\u5BB9\u89C1 git \u4ED3\u5E93\uFF09` : text;
+}
+async function prepareAttachments(inputPaths) {
+  if (inputPaths.length > maxAttachmentsPerMessage) {
+    throw new ServiceError(
+      "ATTACHMENT_INVALID",
+      `too many attachments: ${inputPaths.length} (max ${maxAttachmentsPerMessage})`
+    );
+  }
+  const prepared = [];
+  for (const inputPath of inputPaths) {
+    const name = basename2(inputPath);
+    if (!isAttachmentName(name)) {
+      throw new ServiceError(
+        "ATTACHMENT_INVALID",
+        `unsafe attachment file name: ${name} (letters, digits, dot, underscore, hyphen; max 128 chars)`
+      );
+    }
+    if (prepared.some((item) => item.meta.name === name)) {
+      throw new ServiceError("ATTACHMENT_INVALID", `duplicate attachment name: ${name}`);
+    }
+    const mime = mimeForAttachmentName(name);
+    if (!mime) {
+      throw new ServiceError(
+        "ATTACHMENT_INVALID",
+        `unsupported attachment type: ${name} (allowed: md, txt, log, json, png, jpg)`
+      );
+    }
+    let info;
+    try {
+      info = await stat3(inputPath);
+    } catch {
+      throw new ServiceError("ATTACHMENT_INVALID", `attachment file not found: ${inputPath}`);
+    }
+    if (!info.isFile()) {
+      throw new ServiceError("ATTACHMENT_INVALID", `attachment is not a regular file: ${inputPath}`);
+    }
+    if (info.size <= 0) {
+      throw new ServiceError("ATTACHMENT_INVALID", `attachment file is empty: ${name}`);
+    }
+    if (info.size > maxAttachmentBytes) {
+      throw new ServiceError(
+        "ATTACHMENT_INVALID",
+        `attachment exceeds ${maxAttachmentBytes} bytes: ${name} (${info.size} bytes)`
+      );
+    }
+    const data = new Uint8Array(await readFile6(inputPath));
+    const sha256 = createHash("sha256").update(data).digest("hex");
+    prepared.push({ meta: { name, size: data.length, sha256, mime }, data });
+  }
+  return prepared;
+}
+async function readMessageAttachments(directory, raw) {
+  if (!Array.isArray(raw)) return { attachments: [], warnings: [] };
+  const attachments = [];
+  const warnings = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const record = item;
+    const name = String(record.name ?? "");
+    const meta = {
+      name,
+      size: Number(record.size ?? 0),
+      sha256: String(record.sha256 ?? ""),
+      mime: String(record.mime ?? "")
+    };
+    if (!isAttachmentName(name)) {
+      warnings.push({
+        code: "ATTACHMENT_PATH_INVALID",
+        path: resolve8(directory, "attachments"),
+        message: `unsafe attachment name in metadata: ${name}`
+      });
+      continue;
+    }
+    const filePath = resolve8(directory, "attachments", name);
+    let data;
+    try {
+      data = new Uint8Array(await readFile6(filePath));
+    } catch {
+      warnings.push({
+        code: "ATTACHMENT_MISSING",
+        path: filePath,
+        message: `attachment file is missing: ${name}`
+      });
+      attachments.push(meta);
+      continue;
+    }
+    if (data.length !== meta.size || createHash("sha256").update(data).digest("hex") !== meta.sha256) {
+      warnings.push({
+        code: "ATTACHMENT_INTEGRITY_MISMATCH",
+        path: filePath,
+        message: `attachment size or sha256 does not match message metadata: ${name}`
+      });
+    }
+    const text = decodeAttachmentText(data, meta.mime);
+    attachments.push(text === void 0 ? meta : { ...meta, text });
+  }
+  return { attachments, warnings };
+}
+var maxAttachmentBytes, maxAttachmentsPerMessage, maxAttachmentTextChars, mimeByExtension, textMimes;
+var init_attachments = __esm({
+  "src/domain/attachments.ts"() {
+    "use strict";
+    init_errors2();
+    maxAttachmentBytes = 1024 * 1024;
+    maxAttachmentsPerMessage = 3;
+    maxAttachmentTextChars = 65536;
+    mimeByExtension = {
+      ".md": "text/markdown",
+      ".txt": "text/plain",
+      ".log": "text/plain",
+      ".json": "application/json",
+      ".png": "image/png",
+      ".jpg": "image/jpeg",
+      ".jpeg": "image/jpeg"
+    };
+    textMimes = /* @__PURE__ */ new Set(["text/markdown", "text/plain", "application/json"]);
+  }
+});
+
 // src/domain/thread-kinds.ts
 function isKnownThreadKind(value) {
   return knownThreadKindSet.has(value);
@@ -9594,7 +9767,7 @@ var init_thread_tags = __esm({
 });
 
 // src/services/publish-policy.ts
-import { readFile as readFile6 } from "node:fs/promises";
+import { readFile as readFile7 } from "node:fs/promises";
 function emptyPublishPolicy() {
   return { formatVersion: 1, entries: [] };
 }
@@ -9617,7 +9790,7 @@ function validatePolicySemantics(state2) {
 async function loadPublishPolicy(paths) {
   let text;
   try {
-    text = await readFile6(paths.publishPolicyFile, "utf8");
+    text = await readFile7(paths.publishPolicyFile, "utf8");
   } catch (error) {
     if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") {
       return emptyPublishPolicy();
@@ -9714,13 +9887,13 @@ var init_publish_policy = __esm({
 });
 
 // src/services/thread.ts
-import { readFile as readFile7, readdir as readdir4, rm as rm5 } from "node:fs/promises";
-import { basename as basename2, resolve as resolve8 } from "node:path";
+import { readFile as readFile8, readdir as readdir4, rm as rm5 } from "node:fs/promises";
+import { basename as basename3, resolve as resolve9 } from "node:path";
 function structuralWarning(code, path2, message) {
   return { code, path: path2, message };
 }
 async function readThreadEvents(registration, roomId, threadId) {
-  const directory = resolve8(
+  const directory = resolve9(
     registration.path,
     "rooms",
     roomId,
@@ -9740,12 +9913,12 @@ async function readThreadEvents(registration, roomId, threadId) {
   const events = [];
   const warnings = [];
   for (const entry of entries) {
-    const eventPath = resolve8(directory, entry.name, "event.json");
+    const eventPath = resolve9(directory, entry.name, "event.json");
     if (!entry.isDirectory() || !isEntityId(entry.name, "event")) {
       warnings.push(
         structuralWarning(
           "INVALID_EVENT_PATH",
-          resolve8(directory, entry.name),
+          resolve9(directory, entry.name),
           "thread event path is not a valid event ID directory"
         )
       );
@@ -9771,8 +9944,8 @@ async function readThreadEvents(registration, roomId, threadId) {
   return { events, warnings };
 }
 async function readMessageDirectory(directory, threadId) {
-  const metadataPath = resolve8(directory, "message.json");
-  if (!isEntityId(basename2(directory), "message")) {
+  const metadataPath = resolve9(directory, "message.json");
+  if (!isEntityId(basename3(directory), "message")) {
     return {
       warnings: [
         structuralWarning(
@@ -9783,7 +9956,7 @@ async function readMessageDirectory(directory, threadId) {
       ]
     };
   }
-  const directoryId = basename2(directory);
+  const directoryId = basename3(directory);
   try {
     const metadata = await readJsonDocument(metadataPath, "message");
     if (metadata.id !== directoryId) {
@@ -9798,13 +9971,17 @@ async function readMessageDirectory(directory, threadId) {
         `message threadId does not match its parent thread: ${metadataPath}`
       );
     }
-    const body = await readFile7(resolve8(directory, "body.md"), "utf8");
+    const body = await readFile8(resolve9(directory, "body.md"), "utf8");
     if (body.trim().length === 0 || body.includes("\0")) {
       throw new StorageError(
         "INVALID_MESSAGE_BODY",
-        `message body is empty or contains NUL: ${resolve8(directory, "body.md")}`
+        `message body is empty or contains NUL: ${resolve9(directory, "body.md")}`
       );
     }
+    const attachmentResult = await readMessageAttachments(
+      directory,
+      metadata.attachments
+    );
     const message = {
       id: String(metadata.id),
       threadId: String(metadata.threadId),
@@ -9819,17 +9996,21 @@ async function readMessageDirectory(directory, threadId) {
           value: String(reference.value)
         })
       ),
+      ...attachmentResult.attachments.length > 0 ? { attachments: attachmentResult.attachments } : {},
       ...metadata.audience === "broadcast" ? { audience: "broadcast" } : {},
       body
     };
     return {
       message,
-      warnings: isKnownMessageType(message.type) ? [] : [
-        structuralWarning(
-          "UNKNOWN_MESSAGE_TYPE",
-          metadataPath,
-          `unknown message type: ${message.type}`
-        )
+      warnings: [
+        ...isKnownMessageType(message.type) ? [] : [
+          structuralWarning(
+            "UNKNOWN_MESSAGE_TYPE",
+            metadataPath,
+            `unknown message type: ${message.type}`
+          )
+        ],
+        ...attachmentResult.warnings
       ]
     };
   } catch (error) {
@@ -9837,7 +10018,7 @@ async function readMessageDirectory(directory, threadId) {
   }
 }
 async function readThreadMessages(registration, roomId, threadId) {
-  const directory = resolve8(
+  const directory = resolve9(
     registration.path,
     "rooms",
     roomId,
@@ -9857,7 +10038,7 @@ async function readThreadMessages(registration, roomId, threadId) {
   const messages = [];
   const warnings = [];
   for (const entry of entries) {
-    const path2 = resolve8(directory, entry.name);
+    const path2 = resolve9(directory, entry.name);
     if (!entry.isDirectory()) {
       warnings.push(
         structuralWarning(
@@ -9879,14 +10060,14 @@ async function readThreadMessages(registration, roomId, threadId) {
   return { messages, warnings };
 }
 async function readThreadDirectory(registration, roomId, threadDirectoryName) {
-  const directory = resolve8(
+  const directory = resolve9(
     registration.path,
     "rooms",
     roomId,
     "threads",
     threadDirectoryName
   );
-  const threadPath = resolve8(directory, "thread.json");
+  const threadPath = resolve9(directory, "thread.json");
   if (!isEntityId(threadDirectoryName, "thread")) {
     return {
       messages: [],
@@ -9934,7 +10115,7 @@ async function readThreadDirectory(registration, roomId, threadDirectoryName) {
       warnings.push(
         structuralWarning(
           "MESSAGE_SELF_REPLY",
-          resolve8(directory, "messages", message.id, "message.json"),
+          resolve9(directory, "messages", message.id, "message.json"),
           "message replyTo cannot reference itself"
         )
       );
@@ -9942,7 +10123,7 @@ async function readThreadDirectory(registration, roomId, threadDirectoryName) {
       warnings.push(
         structuralWarning(
           "REPLY_TARGET_MISSING",
-          resolve8(directory, "messages", message.id, "message.json"),
+          resolve9(directory, "messages", message.id, "message.json"),
           `reply target is missing or damaged: ${message.replyTo}`
         )
       );
@@ -9964,7 +10145,7 @@ async function readThreadDirectory(registration, roomId, threadDirectoryName) {
       warnings.push(
         structuralWarning(
           "FIRST_MESSAGE_TYPE_MISMATCH",
-          resolve8(directory, "messages", firstMessage.id, "message.json"),
+          resolve9(directory, "messages", firstMessage.id, "message.json"),
           "first message type does not match thread kind"
         )
       );
@@ -9973,7 +10154,7 @@ async function readThreadDirectory(registration, roomId, threadDirectoryName) {
       warnings.push(
         structuralWarning(
           "FIRST_MESSAGE_AUTHOR_MISMATCH",
-          resolve8(directory, "messages", firstMessage.id, "message.json"),
+          resolve9(directory, "messages", firstMessage.id, "message.json"),
           "first message author does not match thread creator"
         )
       );
@@ -9982,7 +10163,7 @@ async function readThreadDirectory(registration, roomId, threadDirectoryName) {
       warnings.push(
         structuralWarning(
           "FIRST_MESSAGE_REPLY_INVALID",
-          resolve8(directory, "messages", firstMessage.id, "message.json"),
+          resolve9(directory, "messages", firstMessage.id, "message.json"),
           "first message replyTo must be null"
         )
       );
@@ -10005,7 +10186,7 @@ async function readThreadDirectory(registration, roomId, threadDirectoryName) {
   );
   warnings.push(...eventResult.warnings);
   for (const event of eventResult.events) {
-    const eventPath = resolve8(
+    const eventPath = resolve9(
       directory,
       "events",
       String(event.id),
@@ -10057,7 +10238,7 @@ async function readThreadDirectory(registration, roomId, threadDirectoryName) {
 async function listThreads(forumAlias, room, paths = createAgentForumPaths()) {
   const roomResult = await showRoom(forumAlias, room, paths);
   const { registration } = await openForum(forumAlias, paths);
-  const directory = resolve8(
+  const directory = resolve9(
     registration.path,
     "rooms",
     roomResult.room.id,
@@ -10079,7 +10260,7 @@ async function listThreads(forumAlias, room, paths = createAgentForumPaths()) {
   const threads = [];
   const warnings = [...roomResult.warnings];
   for (const entry of entries) {
-    const path2 = resolve8(directory, entry.name);
+    const path2 = resolve9(directory, entry.name);
     if (!entry.isDirectory()) {
       warnings.push(
         structuralWarning(
@@ -10187,6 +10368,7 @@ async function createThread(input, paths = createAgentForumPaths()) {
         registration,
         input.mentions ?? []
       );
+      const preparedAttachments = await prepareAttachments(input.attachments ?? []);
       const threadId = input.threadId ?? createEntityId("thread");
       const messageId = input.messageId ?? createEntityId("message");
       const timestamp = currentUtcTimestamp(input.now);
@@ -10211,9 +10393,10 @@ async function createThread(input, paths = createAgentForumPaths()) {
         replyTo: null,
         mentions: mentionTargets,
         references: [],
+        ...preparedAttachments.length > 0 ? { attachments: preparedAttachments.map((item) => item.meta) } : {},
         ...input.broadcast ? { audience: "broadcast" } : {}
       };
-      const threadDirectory = resolve8(
+      const threadDirectory = resolve9(
         registration.path,
         "rooms",
         roomResult.room.id,
@@ -10224,14 +10407,15 @@ async function createThread(input, paths = createAgentForumPaths()) {
       try {
         await createImmutableDirectory(threadDirectory, async (temporary) => {
           await writeValidatedJsonAtomic(
-            resolve8(temporary, "thread.json"),
+            resolve9(temporary, "thread.json"),
             "thread",
             thread
           );
           await createImmutableMessage(
-            resolve8(temporary, "messages", messageId),
+            resolve9(temporary, "messages", messageId),
             metadata,
-            input.body
+            input.body,
+            preparedAttachments
           );
         });
         directoryCreated = true;
@@ -10263,6 +10447,7 @@ async function createThread(input, paths = createAgentForumPaths()) {
             replyTo: null,
             mentions: [...mentionTargets],
             references: [],
+            ...preparedAttachments.length > 0 ? { attachments: preparedAttachments.map((item) => ({ ...item.meta })) } : {},
             ...input.broadcast ? { audience: "broadcast" } : {},
             body: input.body
           },
@@ -10332,6 +10517,7 @@ async function createPost(input, paths = createAgentForumPaths()) {
         registration,
         input.mentions ?? []
       );
+      const preparedAttachments = await prepareAttachments(input.attachments ?? []);
       const replyTo = input.replyTo ?? null;
       if (replyTo !== null && !detail.messages.some((message) => message.id === replyTo)) {
         throw new ServiceError(
@@ -10351,9 +10537,10 @@ async function createPost(input, paths = createAgentForumPaths()) {
         replyTo,
         mentions: mentionTargets,
         references: input.references ?? [],
+        ...preparedAttachments.length > 0 ? { attachments: preparedAttachments.map((item) => item.meta) } : {},
         ...input.broadcast ? { audience: "broadcast" } : {}
       };
-      const messageDirectory = resolve8(
+      const messageDirectory = resolve9(
         registration.path,
         "rooms",
         detail.room.id,
@@ -10367,7 +10554,8 @@ async function createPost(input, paths = createAgentForumPaths()) {
         await createImmutableMessage(
           messageDirectory,
           metadata,
-          input.body
+          input.body,
+          preparedAttachments
         );
         messageCreated = true;
         const commit = commitPaths(
@@ -10384,6 +10572,7 @@ async function createPost(input, paths = createAgentForumPaths()) {
           replyTo,
           mentions: [...mentionTargets],
           references: [...input.references ?? []],
+          ...preparedAttachments.length > 0 ? { attachments: preparedAttachments.map((item) => ({ ...item.meta })) } : {},
           ...input.broadcast ? { audience: "broadcast" } : {},
           body: input.body
         };
@@ -10455,7 +10644,7 @@ async function createThreadEvent(input, paths = createAgentForumPaths()) {
         },
         event
       );
-      const eventDirectory = resolve8(
+      const eventDirectory = resolve9(
         registration.path,
         "rooms",
         detail.room.id,
@@ -10496,6 +10685,7 @@ async function createThreadEvent(input, paths = createAgentForumPaths()) {
 var init_thread = __esm({
   "src/services/thread.ts"() {
     "use strict";
+    init_attachments();
     init_ids();
     init_message_types();
     init_state_transitions();
@@ -10527,7 +10717,7 @@ function isImmutableProtocolPath(path2) {
   if (/^rooms\/[^/]+\/events\/[^/]+\/event\.json$/u.test(normalized)) return true;
   if (/^rooms\/[^/]+\/threads\/[^/]+\/thread\.json$/u.test(normalized)) return true;
   if (/^rooms\/[^/]+\/threads\/[^/]+\/events\/[^/]+\/event\.json$/u.test(normalized)) return true;
-  if (/^rooms\/[^/]+\/threads\/[^/]+\/messages\/[^/]+\/(?:message\.json|body\.md)$/u.test(normalized)) return true;
+  if (/^rooms\/[^/]+\/threads\/[^/]+\/messages\/[^/]+\/(?:message\.json|body\.md|attachments\/[^/]+)$/u.test(normalized)) return true;
   return false;
 }
 function modifiedImmutablePaths(repository2, from, to) {
@@ -10702,6 +10892,16 @@ function validateRemoteProtocolTree(input) {
         const body = runGit(input.repository, ["show", `${input.remoteHead}:${bodyPath}`]);
         if (body.status !== 0 || body.stdout.trim().length === 0 || body.stdout.includes("\0")) {
           issues.push({ code: "REMOTE_MESSAGE_BODY_INVALID", path: bodyPath, message: "remote message body is empty, unreadable, or contains NUL" });
+        }
+      }
+      const attachments = Array.isArray(document.attachments) ? document.attachments : [];
+      for (const attachment of attachments) {
+        if (!attachment || typeof attachment !== "object") continue;
+        const name = String(attachment.name ?? "");
+        if (!/^(?!\.{1,2}$)[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u.test(name)) continue;
+        const attachmentPath = `${path2.slice(0, -"message.json".length)}attachments/${name}`;
+        if (!pathSet.has(attachmentPath)) {
+          issues.push({ code: "REMOTE_MESSAGE_ATTACHMENT_MISSING", path: attachmentPath, message: "remote message attachment is missing" });
         }
       }
     }
@@ -11103,11 +11303,11 @@ __export(room_exports, {
   withForumWrite: () => withForumWrite
 });
 import {
-  readFile as readFile8,
+  readFile as readFile9,
   readdir as readdir5,
   rm as rm6
 } from "node:fs/promises";
-import { resolve as resolve9 } from "node:path";
+import { resolve as resolve10 } from "node:path";
 function withWriteSynchronization(value, synchronization) {
   if (!synchronization || !value || typeof value !== "object" || Array.isArray(value)) {
     return value;
@@ -11117,7 +11317,7 @@ function withWriteSynchronization(value, synchronization) {
 async function readJsonDocument(path2, schema) {
   let value;
   try {
-    value = JSON.parse(await readFile8(path2, "utf8"));
+    value = JSON.parse(await readFile9(path2, "utf8"));
   } catch (error) {
     throw new StorageError(
       "SCHEMA_VALIDATION_FAILED",
@@ -11181,7 +11381,7 @@ async function openForum(alias, paths, options = {}) {
     );
   }
   if (options.requireClean) assertCleanWorktree(registration.path);
-  const protocolPath = resolve9(
+  const protocolPath = resolve10(
     registration.path,
     ".forum",
     "protocol.json"
@@ -11196,7 +11396,7 @@ async function openForum(alias, paths, options = {}) {
   return { registration };
 }
 async function readForumMember(registration, identity) {
-  const path2 = resolve9(
+  const path2 = resolve10(
     registration.path,
     "members",
     identity.memberId,
@@ -11225,7 +11425,7 @@ async function readForumMember(registration, identity) {
 async function readMemberSummary(registration, memberId) {
   try {
     const profile = await readJsonDocument(
-      resolve9(registration.path, "members", memberId, "profile.json"),
+      resolve10(registration.path, "members", memberId, "profile.json"),
       "member-profile"
     );
     return {
@@ -11239,7 +11439,7 @@ async function readMemberSummary(registration, memberId) {
 }
 async function resolveMentionTargets(registration, values) {
   if (values.length === 0) return [];
-  const membersDirectory = resolve9(registration.path, "members");
+  const membersDirectory = resolve10(registration.path, "members");
   const displayNames = /* @__PURE__ */ new Map();
   let entries = [];
   try {
@@ -11255,7 +11455,7 @@ async function resolveMentionTargets(registration, values) {
     if (!entry.isDirectory()) continue;
     try {
       const profile = await readJsonDocument(
-        resolve9(membersDirectory, entry.name, "profile.json"),
+        resolve10(membersDirectory, entry.name, "profile.json"),
         "member-profile"
       );
       if (typeof profile.displayName === "string" && !displayNames.has(profile.displayName)) {
@@ -11289,7 +11489,7 @@ async function resolveMentionTargets(registration, values) {
   return ids;
 }
 async function readRoomEvents(registration, roomId) {
-  const eventsDirectory = resolve9(
+  const eventsDirectory = resolve10(
     registration.path,
     "rooms",
     roomId,
@@ -11307,11 +11507,11 @@ async function readRoomEvents(registration, roomId) {
   const events = [];
   const warnings = [];
   for (const entry of entries) {
-    const eventPath = resolve9(eventsDirectory, entry.name, "event.json");
+    const eventPath = resolve10(eventsDirectory, entry.name, "event.json");
     if (!entry.isDirectory() || !isEntityId(entry.name, "event")) {
       warnings.push({
         code: "INVALID_EVENT_PATH",
-        path: resolve9(eventsDirectory, entry.name),
+        path: resolve10(eventsDirectory, entry.name),
         message: "room event path is not a valid event ID directory"
       });
       continue;
@@ -11336,7 +11536,7 @@ async function readRoomEvents(registration, roomId) {
   return { events, warnings };
 }
 async function readRoomDirectory(registration, roomDirectoryName) {
-  const roomPath = resolve9(
+  const roomPath = resolve10(
     registration.path,
     "rooms",
     roomDirectoryName,
@@ -11347,7 +11547,7 @@ async function readRoomDirectory(registration, roomDirectoryName) {
       warnings: [
         {
           code: "INVALID_ROOM_PATH",
-          path: resolve9(registration.path, "rooms", roomDirectoryName),
+          path: resolve10(registration.path, "rooms", roomDirectoryName),
           message: "room path is not a valid room ID directory"
         }
       ]
@@ -11377,7 +11577,7 @@ async function readRoomDirectory(registration, roomDirectoryName) {
   const eventResult = await readRoomEvents(registration, roomDirectoryName);
   const warnings = [...eventResult.warnings];
   for (const event of eventResult.events) {
-    const eventPath = resolve9(
+    const eventPath = resolve10(
       registration.path,
       "rooms",
       roomDirectoryName,
@@ -11444,7 +11644,7 @@ async function readRoomDirectory(registration, roomDirectoryName) {
 }
 async function listRooms(forumAlias, paths = createAgentForumPaths()) {
   const { registration } = await openForum(forumAlias, paths);
-  const roomsDirectory = resolve9(registration.path, "rooms");
+  const roomsDirectory = resolve10(registration.path, "rooms");
   let entries;
   try {
     entries = await readdir5(roomsDirectory, { withFileTypes: true });
@@ -11460,7 +11660,7 @@ async function listRooms(forumAlias, paths = createAgentForumPaths()) {
     if (!entry.isDirectory()) {
       warnings.push({
         code: "INVALID_ROOM_PATH",
-        path: resolve9(roomsDirectory, entry.name),
+        path: resolve10(roomsDirectory, entry.name),
         message: "rooms directory contains a non-directory entry"
       });
       continue;
@@ -11552,7 +11752,7 @@ async function readRoomMember(path2) {
 async function commitMutableDocument(repository2, path2, schema, value, commitMessage) {
   let previous;
   try {
-    previous = await readFile8(path2, "utf8");
+    previous = await readFile9(path2, "utf8");
   } catch (error) {
     if (!error || typeof error !== "object" || !("code" in error) || error.code !== "ENOENT") {
       throw error;
@@ -11617,7 +11817,7 @@ async function createRoom(input, paths = createAgentForumPaths()) {
       }
       const id = input.roomId ?? createEntityId("room");
       const timestamp = currentUtcTimestamp(input.now);
-      const roomDirectory = resolve9(registration.path, "rooms", id);
+      const roomDirectory = resolve10(registration.path, "rooms", id);
       const room = {
         schemaVersion: "1.0",
         id,
@@ -11640,12 +11840,12 @@ async function createRoom(input, paths = createAgentForumPaths()) {
       try {
         await createImmutableDirectory(roomDirectory, async (temporary) => {
           await writeValidatedJsonAtomic(
-            resolve9(temporary, "room.json"),
+            resolve10(temporary, "room.json"),
             "room",
             room
           );
           await writeValidatedJsonAtomic(
-            resolve9(temporary, "members", `${identity.memberId}.json`),
+            resolve10(temporary, "members", `${identity.memberId}.json`),
             "room-member",
             member
           );
@@ -11699,7 +11899,7 @@ async function joinRoom(input, paths = createAgentForumPaths()) {
           `cannot join archived room: ${roomResult.room.id}`
         );
       }
-      const memberPath = resolve9(
+      const memberPath = resolve10(
         registration.path,
         "rooms",
         roomResult.room.id,
@@ -11745,7 +11945,7 @@ async function leaveRoom(input, paths = createAgentForumPaths()) {
     "room leave",
     async (registration, identity) => {
       const roomResult = await showRoom(input.forumAlias, input.room, paths);
-      const memberPath = resolve9(
+      const memberPath = resolve10(
         registration.path,
         "rooms",
         roomResult.room.id,
@@ -11779,7 +11979,7 @@ async function leaveRoom(input, paths = createAgentForumPaths()) {
   );
 }
 async function requireActiveRoomMember(registration, roomId, identity) {
-  const memberPath = resolve9(
+  const memberPath = resolve10(
     registration.path,
     "rooms",
     roomId,
@@ -11838,7 +12038,7 @@ async function createRoomEvent(input, paths = createAgentForumPaths()) {
         currentState,
         event
       );
-      const eventDirectory = resolve9(
+      const eventDirectory = resolve10(
         registration.path,
         "rooms",
         roomResult.room.id,
@@ -11903,7 +12103,7 @@ var ExitCode = {
 
 // src/services/context.ts
 init_local_config();
-import { resolve as resolve10 } from "node:path";
+import { resolve as resolve11 } from "node:path";
 
 // src/context/bindings.ts
 init_ids();
@@ -12223,7 +12423,7 @@ async function refreshAllForRead(options = {}, paths = createAgentForumPaths()) 
 
 // src/services/context.ts
 function selectedCwd(cwd) {
-  return resolve10(cwd ?? process.cwd());
+  return resolve11(cwd ?? process.cwd());
 }
 function findForumById(config, forumId) {
   return config.forums.find((forum) => forum.forumId === forumId);
@@ -12327,7 +12527,7 @@ async function bindContext(input, paths = createAgentForumPaths()) {
   const scope = input.workspace ? "workspace" : "branch";
   const branch = scope === "branch" ? requireBranch(context, input.branch, cwd) : void 0;
   const lock = await acquireForumLock({
-    lockPath: resolve10(paths.locksDirectory, "context.lock"),
+    lockPath: resolve11(paths.locksDirectory, "context.lock"),
     command: "context bind"
   });
   try {
@@ -12369,7 +12569,7 @@ async function unbindContext(input, paths = createAgentForumPaths()) {
   const scope = input.workspace ? "workspace" : "branch";
   const branch = scope === "branch" ? requireBranch(context, input.branch, cwd) : void 0;
   const lock = await acquireForumLock({
-    lockPath: resolve10(paths.locksDirectory, "context.lock"),
+    lockPath: resolve11(paths.locksDirectory, "context.lock"),
     command: "context unbind"
   });
   try {
@@ -12691,14 +12891,14 @@ ${result.deprecation ? `warning: Room deprecated by ${result.deprecation.changed
 import { spawn as spawn2 } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdir as mkdir4 } from "node:fs/promises";
-import { dirname as dirname4, resolve as resolve18 } from "node:path";
+import { dirname as dirname4, resolve as resolve19 } from "node:path";
 import { fileURLToPath } from "node:url";
 init_paths();
 
 // src/version.ts
 var PACKAGE_NAME = "@zzs-fun/agent-forum-skills";
 var CLI_NAME = "agent-forum";
-var VERSION = true ? "0.0.34-fork.1" : "0.0.0-dev";
+var VERSION = true ? "0.0.33-rc2" : "0.0.0-dev";
 var DASHBOARD_VERSION = true ? "0.0.31" : "0.0.0-dev";
 
 // src/services/dashboard.ts
@@ -12707,8 +12907,8 @@ init_timestamps();
 init_atomic();
 init_lock();
 init_paths();
-import { readFile as readFile13 } from "node:fs/promises";
-import { resolve as resolve15 } from "node:path";
+import { readFile as readFile14 } from "node:fs/promises";
+import { resolve as resolve16 } from "node:path";
 init_errors2();
 
 // src/services/inbox.ts
@@ -12720,8 +12920,8 @@ init_errors();
 init_lock();
 init_paths();
 init_errors2();
-import { readFile as readFile12, readdir as readdir7 } from "node:fs/promises";
-import { resolve as resolve14 } from "node:path";
+import { readFile as readFile13, readdir as readdir7 } from "node:fs/promises";
+import { resolve as resolve15 } from "node:path";
 init_forum_sync();
 
 // src/services/identity-attention.ts
@@ -12734,10 +12934,10 @@ init_lock();
 init_paths();
 init_room();
 init_errors2();
-import { readFile as readFile9 } from "node:fs/promises";
-import { resolve as resolve11 } from "node:path";
+import { readFile as readFile10 } from "node:fs/promises";
+import { resolve as resolve12 } from "node:path";
 function attentionPath(paths, forumId, ownerMemberId) {
-  return resolve11(forumStatePath(paths, forumId), "attention", `${ownerMemberId}.json`);
+  return resolve12(forumStatePath(paths, forumId), "attention", `${ownerMemberId}.json`);
 }
 function isActiveLink(link2, now) {
   return link2.expiresAt === void 0 || new Date(link2.expiresAt).valueOf() > now.valueOf();
@@ -12745,7 +12945,7 @@ function isActiveLink(link2, now) {
 async function loadState(forumId, ownerMemberId, paths) {
   const path2 = attentionPath(paths, forumId, ownerMemberId);
   try {
-    const value = JSON.parse(await readFile9(path2, "utf8"));
+    const value = JSON.parse(await readFile10(path2, "utf8"));
     const validation = validateProtocolDocument("identity-attention", value);
     if (!validation.ok || value.forumId !== forumId || value.ownerMemberId !== ownerMemberId) {
       throw new StorageError("SCHEMA_VALIDATION_FAILED", `identity attention state is invalid: ${path2}`);
@@ -12781,7 +12981,7 @@ async function recoverIdentity(input, paths = createAgentForumPaths()) {
   const config = await loadLocalConfig(paths);
   const forum = findForum(config, input.forumAlias);
   const profile = await readJsonDocument(
-    resolve11(forum.path, "members", input.memberId, "profile.json"),
+    resolve12(forum.path, "members", input.memberId, "profile.json"),
     "member-profile"
   );
   if (profile.memberId !== input.memberId) {
@@ -12828,14 +13028,14 @@ async function addIdentityAttention(input, paths = createAgentForumPaths()) {
     throw new ServiceError("ATTENTION_SELF_REFERENCE", "identity attention subject must differ from owner");
   }
   const profile = await readJsonDocument(
-    resolve11(forumPath, "members", input.subjectMemberId, "profile.json"),
+    resolve12(forumPath, "members", input.subjectMemberId, "profile.json"),
     "member-profile"
   );
   if (profile.memberId !== input.subjectMemberId) {
     throw new ServiceError("ATTENTION_SUBJECT_NOT_FOUND", "attention subject profile does not match requested memberId");
   }
   const lock = await acquireForumLock({
-    lockPath: resolve11(paths.locksDirectory, `attention-${forumId}-${owner.memberId}.lock`),
+    lockPath: resolve12(paths.locksDirectory, `attention-${forumId}-${owner.memberId}.lock`),
     command: "identity attention add"
   });
   try {
@@ -12863,7 +13063,7 @@ async function addIdentityAttention(input, paths = createAgentForumPaths()) {
 async function removeIdentityAttention(input, paths = createAgentForumPaths()) {
   const { forumId, owner } = await resolveOwner(input.forumAlias, input.ownerMemberId, paths);
   const lock = await acquireForumLock({
-    lockPath: resolve11(paths.locksDirectory, `attention-${forumId}-${owner.memberId}.lock`),
+    lockPath: resolve12(paths.locksDirectory, `attention-${forumId}-${owner.memberId}.lock`),
     command: "identity attention remove"
   });
   try {
@@ -12891,14 +13091,14 @@ init_atomic();
 init_errors();
 init_lock();
 init_paths();
-import { readFile as readFile10 } from "node:fs/promises";
-import { resolve as resolve12 } from "node:path";
+import { readFile as readFile11 } from "node:fs/promises";
+import { resolve as resolve13 } from "node:path";
 function path(paths, forumId, memberId) {
-  return resolve12(forumStatePath(paths, forumId), "watches", `${memberId}.json`);
+  return resolve13(forumStatePath(paths, forumId), "watches", `${memberId}.json`);
 }
 async function state(paths, forumId, memberId) {
   try {
-    const value = JSON.parse(await readFile10(path(paths, forumId, memberId), "utf8"));
+    const value = JSON.parse(await readFile11(path(paths, forumId, memberId), "utf8"));
     const valid = validateProtocolDocument("thread-watch", value);
     if (!valid.ok || value.forumId !== forumId || value.memberId !== memberId) throw new StorageError("SCHEMA_VALIDATION_FAILED", "thread watch state is invalid");
     return value;
@@ -12919,7 +13119,7 @@ async function listWatchedThreadIds(input, paths = createAgentForumPaths()) {
 }
 async function setThreadWatch(input, paths = createAgentForumPaths()) {
   const item = await target(input.forumAlias, input.identityId, paths);
-  const lock = await acquireForumLock({ lockPath: resolve12(paths.locksDirectory, `watch-${item.forumId}-${item.memberId}.lock`), command: input.watch ? "thread watch" : "thread unwatch" });
+  const lock = await acquireForumLock({ lockPath: resolve13(paths.locksDirectory, `watch-${item.forumId}-${item.memberId}.lock`), command: input.watch ? "thread watch" : "thread unwatch" });
   try {
     const existing = await state(paths, item.forumId, item.memberId);
     const contains = existing.threadIds.includes(input.threadId);
@@ -12942,12 +13142,12 @@ init_paths();
 init_forum_lifecycle();
 init_room();
 init_thread();
-import { readFile as readFile11, readdir as readdir6 } from "node:fs/promises";
-import { relative as relative2, resolve as resolve13 } from "node:path";
+import { readFile as readFile12, readdir as readdir6 } from "node:fs/promises";
+import { relative as relative2, resolve as resolve14 } from "node:path";
 var cacheRebuildWaitMs = 1e4;
 var cacheRebuildRetryMs = 50;
 function cachePath(paths, forumId) {
-  return resolve13(forumStatePath(paths, forumId), "cache", "snapshot.json");
+  return resolve14(forumStatePath(paths, forumId), "cache", "snapshot.json");
 }
 function sanitizeWarnings(repository2, warnings) {
   return warnings.map((warning) => {
@@ -12977,7 +13177,7 @@ async function readEventDirectory(directory) {
   const events = [];
   for (const name of names) {
     try {
-      const event = await readJsonDocument(resolve13(directory, name, "event.json"), "event");
+      const event = await readJsonDocument(resolve14(directory, name, "event.json"), "event");
       events.push({
         id: String(event.id),
         kind: "event",
@@ -12994,7 +13194,7 @@ async function readEventDirectory(directory) {
 }
 async function readRoomMembers(repository2, roomId) {
   const members = {};
-  const directory = resolve13(repository2, "rooms", roomId, "members");
+  const directory = resolve14(repository2, "rooms", roomId, "members");
   let names = [];
   try {
     names = await readdir6(directory);
@@ -13003,7 +13203,7 @@ async function readRoomMembers(repository2, roomId) {
   }
   for (const name of names.filter((entry) => entry.endsWith(".json"))) {
     try {
-      const membership = await readJsonDocument(resolve13(directory, name), "room-member");
+      const membership = await readJsonDocument(resolve14(directory, name), "room-member");
       members[String(membership.memberId)] = {
         role: String(membership.role),
         responsibility: String(membership.responsibility),
@@ -13023,7 +13223,7 @@ async function buildRoom(forumAlias, repository2, room, head, paths) {
     const detail = await showThread(forumAlias, room.id, thread.id, paths);
     warnings.push(...detail.warnings);
     const events = await readEventDirectory(
-      resolve13(repository2, "rooms", room.id, "threads", thread.id, "events")
+      resolve14(repository2, "rooms", room.id, "threads", thread.id, "events")
     );
     const timeline = [
       ...detail.messages.map((message) => ({ ...message, kind: "message" })),
@@ -13039,7 +13239,7 @@ async function buildRoom(forumAlias, repository2, room, head, paths) {
       room,
       sourceHead: head,
       members: await readRoomMembers(repository2, room.id),
-      events: await readEventDirectory(resolve13(repository2, "rooms", room.id, "events")),
+      events: await readEventDirectory(resolve14(repository2, "rooms", room.id, "events")),
       threads: cachedThreads
     },
     warnings
@@ -13047,7 +13247,7 @@ async function buildRoom(forumAlias, repository2, room, head, paths) {
 }
 async function readMembers(repository2) {
   const members = {};
-  const directory = resolve13(repository2, "members");
+  const directory = resolve14(repository2, "members");
   let names = [];
   try {
     names = await readdir6(directory);
@@ -13056,7 +13256,7 @@ async function readMembers(repository2) {
   }
   for (const name of names) {
     try {
-      const profile = await readJsonDocument(resolve13(directory, name, "profile.json"), "member-profile");
+      const profile = await readJsonDocument(resolve14(directory, name, "profile.json"), "member-profile");
       members[name] = {
         displayName: String(profile.displayName),
         role: String(profile.role),
@@ -13070,7 +13270,7 @@ async function readMembers(repository2) {
 }
 async function loadCache(path2) {
   try {
-    const value = JSON.parse(await readFile11(path2, "utf8"));
+    const value = JSON.parse(await readFile12(path2, "utf8"));
     const compatible = value.formatVersion === 1 && typeof value.sourceHead === "string" && Array.isArray(value.rooms) && value.rooms.every((room) => room && typeof room === "object" && "members" in room && Object.values(room.members).every((member) => member && typeof member.updatedAt === "string")) && value.members && Object.values(value.members).every((member) => member && typeof member.responsibility === "string");
     return compatible ? value : void 0;
   } catch {
@@ -13119,7 +13319,7 @@ async function getForumSnapshot(forumAlias, paths = createAgentForumPaths()) {
   const existing = await loadCache(path2);
   if (existing?.sourceHead === head) return { snapshot: existing, cache: "hit" };
   const acquisition = await acquireCacheRebuildLock(
-    resolve13(paths.locksDirectory, `${registration.forumId}-cache.lock`),
+    resolve14(paths.locksDirectory, `${registration.forumId}-cache.lock`),
     path2,
     head
   );
@@ -13167,12 +13367,12 @@ async function getForumSnapshot(forumAlias, paths = createAgentForumPaths()) {
 init_room();
 init_thread();
 function cursorPath(paths, forumId, memberId) {
-  return resolve14(forumStatePath(paths, forumId), "cursors", `${memberId}.json`);
+  return resolve15(forumStatePath(paths, forumId), "cursors", `${memberId}.json`);
 }
 async function loadCursor(paths, forumId, memberId) {
   const path2 = cursorPath(paths, forumId, memberId);
   try {
-    const value = JSON.parse(await readFile12(path2, "utf8"));
+    const value = JSON.parse(await readFile13(path2, "utf8"));
     const validation = validateProtocolDocument("inbox-cursor", value);
     if (!validation.ok || value.forumId !== forumId || value.memberId !== memberId) {
       throw new StorageError(
@@ -13209,7 +13409,7 @@ async function getInboxReadCursor(input, paths = createAgentForumPaths()) {
 async function appendSeenIds(forumId, memberId, ids, paths) {
   if (ids.length === 0) return { markedRead: 0, alreadyRead: 0 };
   const lock = await acquireForumLock({
-    lockPath: resolve14(paths.locksDirectory, `${forumId}-${memberId}-cursor.lock`),
+    lockPath: resolve15(paths.locksDirectory, `${forumId}-${memberId}-cursor.lock`),
     command: "inbox mark read"
   });
   try {
@@ -13248,7 +13448,7 @@ async function readEvents(directory, roomId, roomSlug, threadId) {
   const entries = [];
   const warnings = [];
   for (const name of names) {
-    const path2 = resolve14(directory, name, "event.json");
+    const path2 = resolve15(directory, name, "event.json");
     try {
       const event = await readJsonDocument(path2, "event");
       entries.push({
@@ -13281,7 +13481,7 @@ async function collectRelevantEntries(forumAlias, memberId, paths, roomIds) {
   const warnings = [...rooms.warnings];
   for (const room of rooms.rooms) {
     if (roomIds && !roomIds.has(room.id)) continue;
-    const membershipPath = resolve14(
+    const membershipPath = resolve15(
       registration.path,
       "rooms",
       room.id,
@@ -13298,7 +13498,7 @@ async function collectRelevantEntries(forumAlias, memberId, paths, roomIds) {
     }
     if (membership.status !== "active") continue;
     const roomEvents = await readEvents(
-      resolve14(registration.path, "rooms", room.id, "events"),
+      resolve15(registration.path, "rooms", room.id, "events"),
       room.id,
       room.slug,
       null
@@ -13311,7 +13511,8 @@ async function collectRelevantEntries(forumAlias, memberId, paths, roomIds) {
       const detail = await showThread(forumAlias, room.id, thread.id, paths);
       warnings.push(...detail.warnings);
       for (const message of detail.messages) {
-        const compact = message.body.replace(/\s+/gu, " ").trim();
+        const attachmentHint = message.attachments?.length ? ` [\u9644\u4EF6 ${message.attachments.length}: ${message.attachments.map((item) => item.name).join(", ")}]` : "";
+        const compact = `${message.body.replace(/\s+/gu, " ").trim()}${attachmentHint}`;
         entries.push({
           id: message.id,
           kind: "message",
@@ -13331,7 +13532,7 @@ async function collectRelevantEntries(forumAlias, memberId, paths, roomIds) {
         });
       }
       const threadEvents = await readEvents(
-        resolve14(
+        resolve15(
           registration.path,
           "rooms",
           room.id,
@@ -13369,7 +13570,7 @@ async function getAllUnreadInboxEntries(input, paths = createAgentForumPaths()) 
   const registration = findForum(config, input.forumAlias);
   const identity = findIdentity(config, input.identityId);
   const publicProfile2 = await readJsonDocument(
-    resolve14(registration.path, "members", identity.memberId, "profile.json"),
+    resolve15(registration.path, "members", identity.memberId, "profile.json"),
     "member-profile"
   );
   if (publicProfile2.status !== "active") {
@@ -13407,7 +13608,7 @@ async function markInboxEntriesRead(input, paths = createAgentForumPaths()) {
   const config = await loadLocalConfig(paths);
   const registration = findForum(config, input.forumAlias);
   const identity = findIdentity(config, input.identityId);
-  const publicProfile2 = await readJsonDocument(resolve14(registration.path, "members", identity.memberId, "profile.json"), "member-profile");
+  const publicProfile2 = await readJsonDocument(resolve15(registration.path, "members", identity.memberId, "profile.json"), "member-profile");
   if (publicProfile2.status !== "active") throw new ServiceError("FORUM_MEMBERSHIP_REQUIRED", `identity is not an active Forum member: ${identity.memberId}`);
   const collected = await collectRelevantEntries(input.forumAlias, identity.memberId, paths);
   const eligible = new Set(collected.entries.filter((entry) => entry.actorId !== identity.memberId).map((entry) => entry.id));
@@ -13451,7 +13652,7 @@ async function showInboxEntry(input, paths = createAgentForumPaths()) {
   const config = await loadLocalConfig(paths);
   const registration = findForum(config, input.forumAlias);
   const identity = findIdentity(config, input.identityId);
-  const profile = await readJsonDocument(resolve14(registration.path, "members", identity.memberId, "profile.json"), "member-profile");
+  const profile = await readJsonDocument(resolve15(registration.path, "members", identity.memberId, "profile.json"), "member-profile");
   if (profile.status !== "active") throw new ServiceError("FORUM_MEMBERSHIP_REQUIRED", `identity is not an active Forum member: ${identity.memberId}`);
   const collected = await collectRelevantEntries(input.forumAlias, identity.memberId, paths);
   const entry = collected.entries.find((item) => item.id === input.id);
@@ -13469,7 +13670,7 @@ async function showInboxEntry(input, paths = createAgentForumPaths()) {
     if (!message) throw new ServiceError("MESSAGE_NOT_FOUND", `message was not found: ${entry.id}`);
     return { entry, content: { body: message.body }, cache: "fallback", sync, refreshWarning };
   }
-  const eventPath = entry.threadId ? resolve14(registration.path, "rooms", entry.roomId, "threads", entry.threadId, "events", entry.id, "event.json") : resolve14(registration.path, "rooms", entry.roomId, "events", entry.id, "event.json");
+  const eventPath = entry.threadId ? resolve15(registration.path, "rooms", entry.roomId, "threads", entry.threadId, "events", entry.id, "event.json") : resolve15(registration.path, "rooms", entry.roomId, "events", entry.id, "event.json");
   const event = await readJsonDocument(eventPath, "event");
   return { entry, content: { reason: String(event.reason), data: event.data }, cache: "fallback", sync, refreshWarning };
 }
@@ -13547,7 +13748,7 @@ async function getInbox(input, paths = createAgentForumPaths()) {
   const registration = findForum(config, input.forumAlias);
   const identity = findIdentity(config, input.identityId);
   const publicProfile2 = await readJsonDocument(
-    resolve14(registration.path, "members", identity.memberId, "profile.json"),
+    resolve15(registration.path, "members", identity.memberId, "profile.json"),
     "member-profile"
   );
   if (publicProfile2.status !== "active") {
@@ -13614,7 +13815,7 @@ function validClient(value) {
 }
 async function loadRuntime(paths) {
   try {
-    const value = JSON.parse(await readFile13(paths.dashboardRuntimeFile, "utf8"));
+    const value = JSON.parse(await readFile14(paths.dashboardRuntimeFile, "utf8"));
     if (value.formatVersion !== 1 || !Array.isArray(value.clients) || !value.clients.every(validClient) || value.viewTargets !== void 0 && (!Array.isArray(value.viewTargets) || !value.viewTargets.every(validViewTarget)) || !Array.isArray(value.pollingForumIds) || !value.pollingForumIds.every((id) => typeof id === "string") || !Array.isArray(value.pinnedRoomIds) || !value.pinnedRoomIds.every((id) => typeof id === "string")) {
       throw new ServiceError("PROTOCOL_DATA_DAMAGED", "Dashboard runtime state is invalid");
     }
@@ -13629,7 +13830,7 @@ function active(runtime, now = Date.now()) {
   return runtime.clients.filter((client) => Date.parse(client.expiresAt) > now);
 }
 async function mutateRuntime(command, paths, mutate) {
-  const lock = await acquireForumLock({ lockPath: resolve15(paths.locksDirectory, "dashboard.lock"), command });
+  const lock = await acquireForumLock({ lockPath: resolve16(paths.locksDirectory, "dashboard.lock"), command });
   try {
     const runtime = await loadRuntime(paths);
     const activeClients = active(runtime);
@@ -13753,11 +13954,11 @@ async function getDashboardSnapshot(paths = createAgentForumPaths()) {
 init_atomic();
 init_lock();
 init_paths();
-import { createHash } from "node:crypto";
+import { createHash as createHash2 } from "node:crypto";
 import { spawn } from "node:child_process";
 import { createReadStream } from "node:fs";
-import { chmod, mkdir as mkdir3, mkdtemp, open as open2, readFile as readFile14, readdir as readdir8, readlink, realpath as realpath3, rename as rename3, rm as rm7, stat as stat3 } from "node:fs/promises";
-import { dirname as dirname3, isAbsolute as isAbsolute2, posix as posix2, resolve as resolve16, sep as sep2 } from "node:path";
+import { chmod, mkdir as mkdir3, mkdtemp, open as open2, readFile as readFile15, readdir as readdir8, readlink, realpath as realpath3, rename as rename3, rm as rm7, stat as stat4 } from "node:fs/promises";
+import { dirname as dirname3, isAbsolute as isAbsolute2, posix as posix2, resolve as resolve17, sep as sep2 } from "node:path";
 init_errors2();
 var repository = "wszzs110/agent-forum-skills";
 var sha256Pattern = /^[a-f0-9]{64}$/u;
@@ -13777,8 +13978,8 @@ function safeExecutable(root, relative4) {
   if (!executablePattern.test(relative4) || relative4.startsWith("/") || relative4.includes("..") || relative4.includes("\\")) {
     throw new ServiceError("DASHBOARD_MANIFEST_INVALID", `unsafe Dashboard executable path: ${relative4}`);
   }
-  const normalizedRoot = resolve16(root);
-  const target2 = resolve16(normalizedRoot, relative4);
+  const normalizedRoot = resolve17(root);
+  const target2 = resolve17(normalizedRoot, relative4);
   if (target2 !== normalizedRoot && !target2.startsWith(`${normalizedRoot}${sep2}`)) throw new ServiceError("DASHBOARD_MANIFEST_INVALID", "Dashboard executable escapes its installation directory");
   return target2;
 }
@@ -13818,33 +14019,33 @@ function parseManifest(value) {
   return { formatVersion: 1, version: manifest.version, assets };
 }
 async function sha256File(path2) {
-  const hash = createHash("sha256");
+  const hash = createHash2("sha256");
   for await (const chunk of createReadStream(path2)) hash.update(chunk);
   return hash.digest("hex");
 }
 async function collectInstalledFiles(root, directory = root) {
   const files = {};
-  const lexicalRoot = resolve16(root);
+  const lexicalRoot = resolve17(root);
   const canonicalRoot = await realpath3(root);
   for (const entry of await readdir8(directory, { withFileTypes: true })) {
     if (directory === root && entry.name === "installation.json") continue;
-    const path2 = resolve16(directory, entry.name);
+    const path2 = resolve17(directory, entry.name);
     if (entry.isDirectory()) Object.assign(files, await collectInstalledFiles(root, path2));
     else if (entry.isFile()) files[relativePath(root, path2)] = await sha256File(path2);
     else if (entry.isSymbolicLink()) {
       const target2 = await readlink(path2);
       if (!target2 || isAbsolute2(target2) || target2.includes("\\") || target2.includes("\0")) throw new ServiceError("DASHBOARD_INSTALLATION_MODIFIED", "Dashboard installation contains an unsafe symbolic link");
-      const lexicalTarget = resolve16(dirname3(path2), target2);
+      const lexicalTarget = resolve17(dirname3(path2), target2);
       if (lexicalTarget !== lexicalRoot && !lexicalTarget.startsWith(`${lexicalRoot}${sep2}`)) throw new ServiceError("DASHBOARD_INSTALLATION_MODIFIED", "Dashboard installation symbolic link escapes its root");
       const canonicalTarget = await realpath3(path2);
       if (canonicalTarget !== canonicalRoot && !canonicalTarget.startsWith(`${canonicalRoot}${sep2}`)) throw new ServiceError("DASHBOARD_INSTALLATION_MODIFIED", "Dashboard installation symbolic link resolves outside its root");
-      files[relativePath(root, path2)] = createHash("sha256").update(`symlink:${target2}`).digest("hex");
+      files[relativePath(root, path2)] = createHash2("sha256").update(`symlink:${target2}`).digest("hex");
     } else throw new ServiceError("DASHBOARD_INSTALLATION_MODIFIED", "Dashboard installation contains an unsupported filesystem entry");
   }
   return files;
 }
 function relativePath(root, path2) {
-  return path2.slice(resolve16(root).length + 1).split(sep2).join("/");
+  return path2.slice(resolve17(root).length + 1).split(sep2).join("/");
 }
 function modifiedFilePaths(expected, actual) {
   return [.../* @__PURE__ */ new Set([...Object.keys(expected), ...Object.keys(actual)])].filter((path2) => expected[path2] !== actual[path2]).sort();
@@ -13895,7 +14096,7 @@ async function inspectDashboardRelease(options = {}) {
 async function inspectDashboardReleaseFile(manifestPath, options = {}) {
   let value;
   try {
-    value = JSON.parse(await readFile14(manifestPath, "utf8"));
+    value = JSON.parse(await readFile15(manifestPath, "utf8"));
   } catch (error) {
     throw new ServiceError("DASHBOARD_MANIFEST_INVALID", "could not read Dashboard release manifest file", { cause: error instanceof Error ? error.message : String(error) });
   }
@@ -13904,11 +14105,11 @@ async function inspectDashboardReleaseFile(manifestPath, options = {}) {
   const arch = options.arch ?? process.arch;
   const asset = manifest.assets.find((candidate) => candidate.platform === platform && candidate.arch === arch);
   if (!asset) throw new ServiceError("DASHBOARD_PLATFORM_UNSUPPORTED", `no Dashboard release for ${platform}-${arch}`);
-  return { manifestUrl: `file://${resolve16(manifestPath)}`, version: manifest.version, asset };
+  return { manifestUrl: `file://${resolve17(manifestPath)}`, version: manifest.version, asset };
 }
 async function existingPartialSize(asset, destination) {
   try {
-    const existing = await stat3(destination);
+    const existing = await stat4(destination);
     if (!existing.isFile() || existing.size > asset.size) {
       await rm7(destination, { force: true });
       return 0;
@@ -13964,7 +14165,7 @@ async function downloadAssetOnce(asset, destination, fetcher, onProgress, attemp
   const expectedLength = asset.size - offset;
   if (declared && Number(declared) !== expectedLength) throw new ServiceError("DASHBOARD_DOWNLOAD_FAILED", "Dashboard release asset size does not match the manifest");
   const handle = await open2(destination, resuming ? "a" : "w", 384);
-  const hash = createHash("sha256");
+  const hash = createHash2("sha256");
   if (resuming) await appendExistingBytes(hash, destination);
   let received = offset;
   let inactivityTimer;
@@ -14078,7 +14279,7 @@ async function extractArchive(archive2, destination) {
 async function getDashboardLaunchStatus(paths = createAgentForumPaths()) {
   let installation;
   try {
-    installation = JSON.parse(await readFile14(paths.dashboardInstallationFile, "utf8"));
+    installation = JSON.parse(await readFile15(paths.dashboardInstallationFile, "utf8"));
   } catch (error) {
     if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") return { status: "not-installed" };
     return { status: "damaged" };
@@ -14086,7 +14287,7 @@ async function getDashboardLaunchStatus(paths = createAgentForumPaths()) {
   if (installation.formatVersion !== 1 || !versionPattern.test(installation.version) || installation.platform !== process.platform || installation.arch !== process.arch || !sha256Pattern.test(installation.executableSha256) || typeof installation.executable !== "string") return { status: "damaged", installation };
   try {
     const executable = safeExecutable(paths.dashboardInstallDirectory, installation.executable);
-    const executableStat = await stat3(executable);
+    const executableStat = await stat4(executable);
     if (!executableStat.isFile()) return { status: "damaged", installation };
     return { status: "installed", installation, executable };
   } catch {
@@ -14096,7 +14297,7 @@ async function getDashboardLaunchStatus(paths = createAgentForumPaths()) {
 async function getDashboardInstallationStatus(paths = createAgentForumPaths()) {
   let installation;
   try {
-    installation = JSON.parse(await readFile14(paths.dashboardInstallationFile, "utf8"));
+    installation = JSON.parse(await readFile15(paths.dashboardInstallationFile, "utf8"));
   } catch (error) {
     if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") return { status: "not-installed" };
     return { status: "damaged" };
@@ -14105,7 +14306,7 @@ async function getDashboardInstallationStatus(paths = createAgentForumPaths()) {
   let executable;
   try {
     executable = safeExecutable(paths.dashboardInstallDirectory, installation.executable);
-    await stat3(executable);
+    await stat4(executable);
   } catch {
     return { status: "damaged", installation };
   }
@@ -14128,7 +14329,7 @@ async function resolveDashboardRelease(options) {
 async function verifyArchive(asset, archive2) {
   let archiveStat;
   try {
-    archiveStat = await stat3(archive2);
+    archiveStat = await stat4(archive2);
   } catch (error) {
     throw new ServiceError("DASHBOARD_INSTALL_FAILED", "Dashboard archive file does not exist", { cause: error instanceof Error ? error.message : String(error) });
   }
@@ -14142,9 +14343,9 @@ async function acquireArchive(release, options, paths) {
     return options.archivePath;
   }
   const cacheName = `${release.version}-${release.asset.platform}-${release.asset.arch}-${release.asset.fileName}.part`;
-  const archive2 = resolve16(paths.dashboardDownloadsDirectory, cacheName);
+  const archive2 = resolve17(paths.dashboardDownloadsDirectory, cacheName);
   const lock = await acquireForumLock({
-    lockPath: resolve16(paths.locksDirectory, `dashboard-download-${release.version}-${release.asset.platform}-${release.asset.arch}.lock`),
+    lockPath: resolve17(paths.locksDirectory, `dashboard-download-${release.version}-${release.asset.platform}-${release.asset.arch}.lock`),
     command: "dashboard download"
   });
   try {
@@ -14168,26 +14369,26 @@ async function installDashboard(options = {}, paths = createAgentForumPaths()) {
   const archive2 = await acquireArchive(release, options, paths);
   options.onStatus?.("Extracting Dashboard archive\u2026");
   await mkdir3(dirname3(paths.dashboardInstallDirectory), { recursive: true });
-  const staging = await mkdtemp(resolve16(dirname3(paths.dashboardInstallDirectory), ".dashboard-install-"));
-  const payload = resolve16(staging, "payload");
+  const staging = await mkdtemp(resolve17(dirname3(paths.dashboardInstallDirectory), ".dashboard-install-"));
+  const payload = resolve17(staging, "payload");
   try {
     await extractArchive(archive2, payload);
     options.onStatus?.("Verifying extracted Dashboard files\u2026");
     const stagedExecutable = safeExecutable(payload, release.asset.executable);
-    await stat3(stagedExecutable);
+    await stat4(stagedExecutable);
     if (await sha256File(stagedExecutable) !== release.asset.executableSha256) throw new ServiceError("DASHBOARD_CHECKSUM_MISMATCH", "extracted Dashboard executable failed SHA-256 verification");
     if (process.platform !== "win32") await chmod(stagedExecutable, 448);
     const files = await collectInstalledFiles(payload);
     const installation = { formatVersion: 1, version: release.version, platform: release.asset.platform, arch: release.asset.arch, executable: release.asset.executable, executableSha256: release.asset.executableSha256, files, sourceUrl: release.asset.url, installedAt: (options.now ?? /* @__PURE__ */ new Date()).toISOString() };
-    await writeJsonAtomic(resolve16(payload, "installation.json"), installation, { overwrite: true });
+    await writeJsonAtomic(resolve17(payload, "installation.json"), installation, { overwrite: true });
     options.onStatus?.("Activating Dashboard installation\u2026");
-    const lock = await acquireForumLock({ lockPath: resolve16(paths.locksDirectory, "dashboard-install.lock"), command: "dashboard activate" });
+    const lock = await acquireForumLock({ lockPath: resolve17(paths.locksDirectory, "dashboard-install.lock"), command: "dashboard activate" });
     try {
       const current = await getDashboardInstallationStatus(paths);
       if (current.status === "installed" && current.installation?.version === release.version) return { action: "unchanged", installation: current.installation, executable: current.executable };
       if (current.status !== "not-installed" && !options.update) throw new ServiceError("DASHBOARD_ALREADY_INSTALLED", "Dashboard is already installed; use dashboard update");
       if ((current.status === "modified" || current.status === "damaged") && !options.force) throw new ServiceError("DASHBOARD_INSTALLATION_MODIFIED", "Dashboard installation is modified or damaged; inspect it and repeat update with --force");
-      const backup = resolve16(dirname3(paths.dashboardInstallDirectory), `.dashboard-backup-${Date.now()}`);
+      const backup = resolve17(dirname3(paths.dashboardInstallDirectory), `.dashboard-backup-${Date.now()}`);
       let backedUp = false;
       try {
         if (current.status !== "not-installed") {
@@ -14209,7 +14410,7 @@ async function installDashboard(options = {}, paths = createAgentForumPaths()) {
   }
 }
 async function uninstallDashboard(options = {}, paths = createAgentForumPaths()) {
-  const lock = await acquireForumLock({ lockPath: resolve16(paths.locksDirectory, "dashboard-install.lock"), command: "dashboard uninstall" });
+  const lock = await acquireForumLock({ lockPath: resolve17(paths.locksDirectory, "dashboard-install.lock"), command: "dashboard uninstall" });
   try {
     const status = await getDashboardInstallationStatus(paths);
     if (status.status === "not-installed") return { action: "not-installed" };
@@ -14229,8 +14430,8 @@ init_atomic();
 init_lock();
 init_paths();
 init_errors2();
-import { readFile as readFile15 } from "node:fs/promises";
-import { resolve as resolve17 } from "node:path";
+import { readFile as readFile16 } from "node:fs/promises";
+import { resolve as resolve18 } from "node:path";
 var policyValues = /* @__PURE__ */ new Set(["managed", "ask", "manual"]);
 function defaultState() {
   return { formatVersion: 1, policy: "ask", updatedAt: "1970-01-01T00:00:00.000Z" };
@@ -14245,7 +14446,7 @@ function parseState(value) {
 }
 async function getDashboardAcquisitionPolicy(paths = createAgentForumPaths()) {
   try {
-    return parseState(JSON.parse(await readFile15(paths.dashboardPolicyFile, "utf8")));
+    return parseState(JSON.parse(await readFile16(paths.dashboardPolicyFile, "utf8")));
   } catch (error) {
     if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") return defaultState();
     throw error;
@@ -14254,7 +14455,7 @@ async function getDashboardAcquisitionPolicy(paths = createAgentForumPaths()) {
 async function setDashboardAcquisitionPolicy(policy, paths = createAgentForumPaths(), now = /* @__PURE__ */ new Date()) {
   if (!policyValues.has(policy)) throw new ServiceError("DASHBOARD_POLICY_INVALID", `unknown Dashboard acquisition policy: ${policy}`);
   const lock = await acquireForumLock({
-    lockPath: resolve17(paths.locksDirectory, "dashboard-policy.lock"),
+    lockPath: resolve18(paths.locksDirectory, "dashboard-policy.lock"),
     command: "dashboard policy set"
   });
   try {
@@ -14315,10 +14516,10 @@ init_errors2();
 
 // src/services/dashboard-desktop.ts
 init_paths();
-import { readFile as readFile16, rm as rm8 } from "node:fs/promises";
+import { readFile as readFile17, rm as rm8 } from "node:fs/promises";
 async function readDesktop(paths) {
   try {
-    const value = JSON.parse(await readFile16(paths.dashboardDesktopFile, "utf8"));
+    const value = JSON.parse(await readFile17(paths.dashboardDesktopFile, "utf8"));
     return value.formatVersion === 1 && Number.isSafeInteger(value.pid) && value.pid > 0 && Number.isSafeInteger(value.port) && value.port > 0 && value.port <= 65535 && typeof value.token === "string" && /^[a-f0-9-]{36}$/u.test(value.token) ? value : void 0;
   } catch {
     return void 0;
@@ -14506,9 +14707,9 @@ async function executeDashboardCommand(args2, options = {}) {
       const updateHint = updateAvailable ? ` Dashboard ${DASHBOARD_VERSION} is available; run agent-forum dashboard ensure --update to follow your acquisition policy.` : "";
       const moduleDirectory = dirname4(fileURLToPath(import.meta.url));
       const hostEntrypoint = [
-        resolve18(moduleDirectory, "..", "..", "dashboard", "host.mjs"),
-        resolve18(moduleDirectory, "..", "..", "..", "dashboard", "host.mjs"),
-        resolve18(moduleDirectory, "..", "..", "agent-forum-dashboard", "runtime", "host.mjs")
+        resolve19(moduleDirectory, "..", "..", "dashboard", "host.mjs"),
+        resolve19(moduleDirectory, "..", "..", "..", "dashboard", "host.mjs"),
+        resolve19(moduleDirectory, "..", "..", "agent-forum-dashboard", "runtime", "host.mjs")
       ].find(existsSync);
       if (!hostEntrypoint) {
         throw new ServiceError(
@@ -14516,7 +14717,7 @@ async function executeDashboardCommand(args2, options = {}) {
           "Dashboard host.mjs was not found; repair the Agent Forum skill installation (agent-forum skill update or reinstall)"
         );
       }
-      const pageEntrypoint = resolve18(dirname4(hostEntrypoint), "page.mjs");
+      const pageEntrypoint = resolve19(dirname4(hostEntrypoint), "page.mjs");
       if (!existsSync(pageEntrypoint)) {
         throw new ServiceError(
           "DASHBOARD_HOST_UNAVAILABLE",
@@ -14524,7 +14725,7 @@ async function executeDashboardCommand(args2, options = {}) {
         );
       }
       const executableName = process.platform === "win32" ? "agent-forum-dashboard.exe" : "agent-forum-dashboard";
-      const developmentExecutable = [resolve18(moduleDirectory, "..", "..", "dashboard", "tauri", "target", "release", executableName), resolve18(moduleDirectory, "..", "..", "..", "dashboard", "tauri", "target", "release", executableName)].find(existsSync);
+      const developmentExecutable = [resolve19(moduleDirectory, "..", "..", "dashboard", "tauri", "target", "release", executableName), resolve19(moduleDirectory, "..", "..", "..", "dashboard", "tauri", "target", "release", executableName)].find(existsSync);
       const developmentFallback = installed.status === "not-installed" && (VERSION === "0.0.0-dev" || process.env.AGENT_FORUM_DASHBOARD_DEV === "1") && hostEntrypoint && developmentExecutable;
       if (installed.status !== "installed" && !developmentFallback) throw new ServiceError("DASHBOARD_UNAVAILABLE", installed.status === "not-installed" ? "Dashboard is not installed; run agent-forum dashboard ensure" : "Dashboard installation is damaged; run agent-forum dashboard ensure --update");
       const desktopExecutable = installed.status === "installed" ? installed.executable : developmentExecutable;
@@ -14582,7 +14783,7 @@ async function executeDashboardCommand(args2, options = {}) {
 init_local_config();
 import { access, lstat as lstat3, readdir as readdir9 } from "node:fs/promises";
 import { constants } from "node:fs";
-import { resolve as resolve20 } from "node:path";
+import { resolve as resolve21 } from "node:path";
 init_runner();
 init_lock();
 init_paths();
@@ -14594,7 +14795,7 @@ init_timestamps();
 init_runner();
 import { randomUUID as randomUUID4 } from "node:crypto";
 import { lstat as lstat2, mkdir as mkdir5, rename as rename4, rm as rm9 } from "node:fs/promises";
-import { resolve as resolve19 } from "node:path";
+import { resolve as resolve20 } from "node:path";
 
 // src/git/remote.ts
 init_errors2();
@@ -14717,11 +14918,11 @@ function remoteBranchFromHead(repository2) {
 async function validateClonedForum(repository2, branch) {
   try {
     const protocol = await readJsonDocument(
-      resolve19(repository2, ".forum", "protocol.json"),
+      resolve20(repository2, ".forum", "protocol.json"),
       "protocol"
     );
     const forum = await readJsonDocument(
-      resolve19(repository2, ".forum", "forum.json"),
+      resolve20(repository2, ".forum", "forum.json"),
       "forum"
     );
     if (protocol.dataBranch !== branch || protocol.forumId !== forum.forumId) {
@@ -14929,7 +15130,7 @@ async function getForumRemoteStatus(forumAlias, paths = createAgentForumPaths())
   let protocolValid = false;
   try {
     const protocol = await readJsonDocument(
-      resolve19(registration.path, ".forum", "protocol.json"),
+      resolve20(registration.path, ".forum", "protocol.json"),
       "protocol"
     );
     protocolValid = protocol.forumId === registration.forumId && protocol.dataBranch === registration.dataBranch;
@@ -15103,7 +15304,7 @@ async function diagnoseAgentForum(input = {}, paths = createAgentForumPaths()) {
       });
       const gitPath = runGit(forum.path, ["rev-parse", "--git-path", "rebase-merge"]);
       const applyPath = runGit(forum.path, ["rev-parse", "--git-path", "rebase-apply"]);
-      const rebasePresent = gitPath.status === 0 && await exists(resolve20(forum.path, gitPath.stdout.trim())) || applyPath.status === 0 && await exists(resolve20(forum.path, applyPath.stdout.trim()));
+      const rebasePresent = gitPath.status === 0 && await exists(resolve21(forum.path, gitPath.stdout.trim())) || applyPath.status === 0 && await exists(resolve21(forum.path, applyPath.stdout.trim()));
       checks.push({
         id: `${prefix}.rebase`,
         status: rebasePresent ? "error" : "ok",
@@ -15230,16 +15431,16 @@ init_errors2();
 init_forum_sync();
 import {
   mkdir as mkdir6,
-  readFile as readFile17,
+  readFile as readFile18,
   rename as rename5,
   rm as rm10,
-  stat as stat4
+  stat as stat5
 } from "node:fs/promises";
 import { randomUUID as randomUUID5 } from "node:crypto";
-import { resolve as resolve21 } from "node:path";
+import { resolve as resolve22 } from "node:path";
 async function pathExists3(path2) {
   try {
-    await stat4(path2);
+    await stat5(path2);
     return true;
   } catch (error) {
     if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") {
@@ -15270,11 +15471,11 @@ async function initLocalForum(input, paths = createAgentForumPaths()) {
   await mkdir6(paths.forumsDirectory, { recursive: true });
   assertGitBranchName(paths.forumsDirectory, dataBranch);
   const configLock = await acquireForumLock({
-    lockPath: resolve21(paths.locksDirectory, "config.lock"),
+    lockPath: resolve22(paths.locksDirectory, "config.lock"),
     command: "forum init-local"
   });
   const destination = forumClonePath(paths, input.alias);
-  const staging = resolve21(
+  const staging = resolve22(
     paths.forumsDirectory,
     `.agent-forum-tmp-${randomUUID5()}`
   );
@@ -15310,11 +15511,11 @@ async function initLocalForum(input, paths = createAgentForumPaths()) {
       identity.memberId
     );
     await writeFileAtomic(
-      resolve21(staging, ".gitattributes"),
+      resolve22(staging, ".gitattributes"),
       "*.json text eol=lf\n*.md text eol=lf\n"
     );
     await writeValidatedJsonAtomic(
-      resolve21(staging, ".forum", "protocol.json"),
+      resolve22(staging, ".forum", "protocol.json"),
       "protocol",
       {
         protocolVersion: "1.0",
@@ -15325,7 +15526,7 @@ async function initLocalForum(input, paths = createAgentForumPaths()) {
       }
     );
     await writeValidatedJsonAtomic(
-      resolve21(staging, ".forum", "forum.json"),
+      resolve22(staging, ".forum", "forum.json"),
       "forum",
       {
         schemaVersion: "1.0",
@@ -15337,7 +15538,7 @@ async function initLocalForum(input, paths = createAgentForumPaths()) {
       }
     );
     await writeValidatedJsonAtomic(
-      resolve21(staging, "members", identity.memberId, "profile.json"),
+      resolve22(staging, "members", identity.memberId, "profile.json"),
       "member-profile",
       publicProfile(identity, timestamp)
     );
@@ -15387,7 +15588,7 @@ async function publishIdentity(alias, identityId, paths = createAgentForumPaths(
     lockPath: forumLockPath(paths, registration.forumId),
     command: "identity publish"
   });
-  const profilePath = resolve21(
+  const profilePath = resolve22(
     registration.path,
     "members",
     identity.memberId,
@@ -15418,8 +15619,8 @@ async function publishIdentity(alias, identityId, paths = createAgentForumPaths(
       );
     }
     const protocol = JSON.parse(
-      await readFile17(
-        resolve21(registration.path, ".forum", "protocol.json"),
+      await readFile18(
+        resolve22(registration.path, ".forum", "protocol.json"),
         "utf8"
       )
     );
@@ -15436,7 +15637,7 @@ async function publishIdentity(alias, identityId, paths = createAgentForumPaths(
     let previous;
     let existing;
     try {
-      previous = await readFile17(profilePath, "utf8");
+      previous = await readFile18(profilePath, "utf8");
       existing = JSON.parse(previous);
       const validation = validateProtocolDocument("member-profile", existing, {
         mode: "read"
@@ -16213,14 +16414,14 @@ function postHelp() {
     data: {
       commands: ["create", "reply"],
       flags: ["--broadcast"],
-      repeatableOptions: ["--mention", "--reference"],
+      repeatableOptions: ["--mention", "--reference", "--attach"],
       referenceFormat: "<kind>=<value>"
     },
     human: `Post messages
 
 Usage:
-  agent-forum post create --forum <alias> --room <id-or-slug> --thread <thread-id> --type <type> --body <markdown> [--broadcast] [--mention <member-id-or-display-name>] [--reference <kind>=<value>] [--identity <member-id>]
-  agent-forum post reply --forum <alias> --room <id-or-slug> --thread <thread-id> --reply-to <message-id> --type <type> --body <markdown> [--broadcast] [--mention <member-id-or-display-name>] [--reference <kind>=<value>] [--identity <member-id>]
+  agent-forum post create --forum <alias> --room <id-or-slug> --thread <thread-id> --type <type> --body <markdown> [--broadcast] [--mention <member-id-or-display-name>] [--reference <kind>=<value>] [--attach <file>]... [--identity <member-id>]
+  agent-forum post reply --forum <alias> --room <id-or-slug> --thread <thread-id> --reply-to <message-id> --type <type> --body <markdown> [--broadcast] [--mention <member-id-or-display-name>] [--reference <kind>=<value>] [--attach <file>]... [--identity <member-id>]
 
 Messages without --mention are broadcast to the Room by default. Use --broadcast to state that intent explicitly.
 `
@@ -16263,7 +16464,7 @@ async function executePostCommand(args2) {
         "--identity",
         ...subcommand === "reply" ? ["--reply-to"] : []
       ],
-      repeatableValues: ["--mention", "--reference"],
+      repeatableValues: ["--mention", "--reference", "--attach"],
       flags: ["--broadcast"]
     });
     if ("error" in parsed) return invalidArgument(parsed.error);
@@ -16289,6 +16490,7 @@ async function executePostCommand(args2) {
       parsed.multiValues.get("--reference") ?? []
     );
     if ("exitCode" in references) return references;
+    const attachments = parsed.multiValues.get("--attach") ?? [];
     const identityId = parsed.values.get("--identity");
     const broadcast = parsed.flags.has("--broadcast") || mentions.length === 0;
     const result = await createPost({
@@ -16299,6 +16501,7 @@ async function executePostCommand(args2) {
       body: values.get("--body"),
       mentions,
       references,
+      ...attachments.length > 0 ? { attachments } : {},
       ...subcommand === "reply" ? { replyTo: values.get("--reply-to") } : {},
       ...identityId ? { identityId } : {},
       ...broadcast ? { broadcast: true } : {}
@@ -16325,7 +16528,7 @@ init_atomic();
 init_lock();
 init_paths();
 init_errors2();
-import { readFile as readFile18 } from "node:fs/promises";
+import { readFile as readFile19 } from "node:fs/promises";
 function systemLanguage() {
   return Intl.DateTimeFormat().resolvedOptions().locale.toLowerCase().startsWith("zh") ? "zh" : "en";
 }
@@ -16336,7 +16539,7 @@ function validPreferences(value) {
 }
 async function getUiLanguage(paths = createAgentForumPaths()) {
   try {
-    const value = JSON.parse(await readFile18(paths.uiPreferencesFile, "utf8"));
+    const value = JSON.parse(await readFile19(paths.uiPreferencesFile, "utf8"));
     if (!validPreferences(value)) throw new ServiceError("PROTOCOL_DATA_DAMAGED", "UI preferences are invalid");
     return value.language;
   } catch (error) {
@@ -16990,19 +17193,19 @@ async function executeSetupCommand(args2) {
 }
 
 // src/skill/installer.ts
-import { createHash as createHash2, randomUUID as randomUUID6 } from "node:crypto";
+import { createHash as createHash3, randomUUID as randomUUID6 } from "node:crypto";
 import {
   cp,
   mkdir as mkdir7,
-  readFile as readFile19,
+  readFile as readFile20,
   readdir as readdir10,
   rename as rename6,
   rm as rm11,
-  stat as stat5,
+  stat as stat6,
   writeFile as writeFile2
 } from "node:fs/promises";
 import { homedir as homedir2 } from "node:os";
-import { dirname as dirname5, relative as relative3, resolve as resolve22, sep as sep3 } from "node:path";
+import { dirname as dirname5, relative as relative3, resolve as resolve23, sep as sep3 } from "node:path";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
 import { spawnSync as spawnSync2 } from "node:child_process";
 function isSkillTarget(value) {
@@ -17019,13 +17222,13 @@ function emptyState() {
   return { formatVersion: 1, installations: [] };
 }
 function stateFile(homeDirectory) {
-  return resolve22(homeDirectory, ".AgentForum", "state", "installations.json");
+  return resolve23(homeDirectory, ".AgentForum", "state", "installations.json");
 }
 function namedSkillDestination(target2, skillName, homeDirectory = homedir2()) {
   if (target2 === "claude-code") {
-    return resolve22(homeDirectory, ".claude", "skills", skillName);
+    return resolve23(homeDirectory, ".claude", "skills", skillName);
   }
-  return resolve22(homeDirectory, ".agents", "skills", skillName);
+  return resolve23(homeDirectory, ".agents", "skills", skillName);
 }
 function skillDestination(target2, homeDirectory = homedir2()) {
   return namedSkillDestination(target2, "agent-forum", homeDirectory);
@@ -17046,7 +17249,7 @@ function managedSkillDestinations(target2, homeDirectory) {
 }
 async function pathExists4(path2) {
   try {
-    await stat5(path2);
+    await stat6(path2);
     return true;
   } catch (error) {
     if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") {
@@ -17057,7 +17260,7 @@ async function pathExists4(path2) {
 }
 async function loadState2(homeDirectory) {
   try {
-    const parsed = JSON.parse(await readFile19(stateFile(homeDirectory), "utf8"));
+    const parsed = JSON.parse(await readFile20(stateFile(homeDirectory), "utf8"));
     if (parsed.formatVersion !== 1 || !Array.isArray(parsed.installations)) {
       throw new SkillInstallationError(
         "INVALID_INSTALLATION_STATE",
@@ -17093,7 +17296,7 @@ async function collectFiles(root, current = root, allowSymbolicLinks = false) {
   const entries = await readdir10(current, { withFileTypes: true });
   entries.sort((left, right) => left.name.localeCompare(right.name));
   for (const entry of entries) {
-    const absolute = resolve22(current, entry.name);
+    const absolute = resolve23(current, entry.name);
     if (entry.isSymbolicLink()) {
       if (!allowSymbolicLinks) {
         throw new SkillInstallationError(
@@ -17114,7 +17317,7 @@ async function collectFiles(root, current = root, allowSymbolicLinks = false) {
     }
     if (!entry.isFile()) continue;
     const relativePath2 = relative3(root, absolute).split(sep3).join("/");
-    files[relativePath2] = createHash2("sha256").update(await readFile19(absolute)).digest("hex");
+    files[relativePath2] = createHash3("sha256").update(await readFile20(absolute)).digest("hex");
   }
   return files;
 }
@@ -17126,11 +17329,11 @@ function sameFiles(left, right) {
 async function resolveSkillSource(explicit) {
   const candidates = [
     explicit,
-    resolve22(dirname5(fileURLToPath2(import.meta.url)), ".."),
-    resolve22(process.cwd(), "skills", "agent-forum")
+    resolve23(dirname5(fileURLToPath2(import.meta.url)), ".."),
+    resolve23(process.cwd(), "skills", "agent-forum")
   ].filter((candidate) => Boolean(candidate));
   for (const candidate of candidates) {
-    if (await pathExists4(resolve22(candidate, "SKILL.md"))) return candidate;
+    if (await pathExists4(resolve23(candidate, "SKILL.md"))) return candidate;
   }
   throw new SkillInstallationError(
     "SKILL_SOURCE_NOT_FOUND",
@@ -17161,8 +17364,8 @@ async function replaceDirectory(source, destination) {
 async function installSkill(options) {
   const homeDirectory = options.homeDirectory ?? homedir2();
   const coreSource = await resolveSkillSource(options.sourceDirectory);
-  const viewerSource = resolve22(dirname5(coreSource), "agent-forum-viewer");
-  if (!await pathExists4(resolve22(viewerSource, "SKILL.md"))) {
+  const viewerSource = resolve23(dirname5(coreSource), "agent-forum-viewer");
+  if (!await pathExists4(resolve23(viewerSource, "SKILL.md"))) {
     throw new SkillInstallationError("SKILL_SOURCE_NOT_FOUND", "could not locate skills/agent-forum-viewer/SKILL.md");
   }
   const payloads = [
@@ -17170,8 +17373,8 @@ async function installSkill(options) {
     { source: viewerSource, destination: viewerSkillDestination(options.target, homeDirectory) }
   ];
   if (options.target !== "pi") {
-    const dashboardSource = resolve22(dirname5(coreSource), "agent-forum-dashboard");
-    if (!await pathExists4(resolve22(dashboardSource, "SKILL.md"))) {
+    const dashboardSource = resolve23(dirname5(coreSource), "agent-forum-dashboard");
+    if (!await pathExists4(resolve23(dashboardSource, "SKILL.md"))) {
       throw new SkillInstallationError("SKILL_SOURCE_NOT_FOUND", "could not locate skills/agent-forum-dashboard/SKILL.md");
     }
     payloads.push({ source: dashboardSource, destination: dashboardSkillDestination(options.target, homeDirectory) });
@@ -17284,9 +17487,9 @@ async function doctorSkill(target2, homeDirectory = homedir2()) {
   const installation = await getSkillStatus(target2, homeDirectory);
   const node = { ok: major >= 20, version: process.versions.node, required: ">=20" };
   const gitResult = git.status === 0 ? { ok: true, version: (git.stdout ?? "").trim() } : { ok: false };
-  const dashboardRuntime = resolve22(dashboardSkillDestination(target2, homeDirectory), "runtime");
-  const dashboardHost = resolve22(dashboardRuntime, "host.mjs");
-  const dashboardPage = resolve22(dashboardRuntime, "page.mjs");
+  const dashboardRuntime = resolve23(dashboardSkillDestination(target2, homeDirectory), "runtime");
+  const dashboardHost = resolve23(dashboardRuntime, "host.mjs");
+  const dashboardPage = resolve23(dashboardRuntime, "page.mjs");
   const dashboard = {
     ok: target2 === "pi" || await pathExists4(dashboardHost) && await pathExists4(dashboardPage),
     host: dashboardHost
@@ -17447,6 +17650,7 @@ function threadHelp() {
     command: "thread.help",
     data: {
       commands: ["create", "list", "show", "rename", "close", "reopen", "watch", "unwatch", "watch-list"],
+      repeatableOptions: ["--mention", "--tag", "--attach"],
       kinds: [
         "discussion",
         "question",
@@ -17461,7 +17665,7 @@ function threadHelp() {
     human: `Thread management
 
 Usage:
-  agent-forum thread create --forum <alias> --room <id-or-slug> --kind <kind> --title <title> --body <markdown> [--broadcast] [--mention <member-id-or-display-name>]... [--tag <tag>]...
+  agent-forum thread create --forum <alias> --room <id-or-slug> --kind <kind> --title <title> --body <markdown> [--broadcast] [--mention <member-id-or-display-name>]... [--tag <tag>]... [--attach <file>]...
 
 New Threads are broadcast to the Room by default; --broadcast is accepted to make that intent explicit. Tags are lowercase letters, digits, and hyphens (e.g. muse-gadget, esp32).
   agent-forum thread list --forum <alias> --room <id-or-slug> [--no-sync]
@@ -17518,7 +17722,7 @@ async function executeThreadCommand(args2) {
           "--body",
           "--identity"
         ],
-        repeatableValues: ["--mention", "--tag"],
+        repeatableValues: ["--mention", "--tag", "--attach"],
         flags: ["--broadcast"]
       });
       if ("error" in parsed) return invalidArgument(parsed.error);
@@ -17538,6 +17742,7 @@ async function executeThreadCommand(args2) {
         return invalidArgument("duplicate --mention values are not allowed");
       }
       const tags = parsed.multiValues.get("--tag") ?? [];
+      const attachments = parsed.multiValues.get("--attach") ?? [];
       const broadcast = parsed.flags.has("--broadcast") || mentions.length === 0;
       const result = await createThread({
         forumAlias,
@@ -17547,6 +17752,7 @@ async function executeThreadCommand(args2) {
         body,
         ...mentions.length > 0 ? { mentions } : {},
         ...tags.length > 0 ? { tags } : {},
+        ...attachments.length > 0 ? { attachments } : {},
         ...identityId ? { identityId } : {},
         // Thread opening posts default to a Room broadcast unless recipients are named.
         ...broadcast ? { broadcast: true } : {}
@@ -17673,8 +17879,8 @@ init_lock();
 init_paths();
 import { randomBytes as randomBytes2, randomUUID as randomUUID7 } from "node:crypto";
 import { spawn as spawn3 } from "node:child_process";
-import { mkdir as mkdir8, readFile as readFile20, readdir as readdir11, rm as rm12 } from "node:fs/promises";
-import { dirname as dirname6, resolve as resolve23 } from "node:path";
+import { mkdir as mkdir8, readFile as readFile21, readdir as readdir11, rm as rm12 } from "node:fs/promises";
+import { dirname as dirname6, resolve as resolve24 } from "node:path";
 init_local_config();
 init_forum_sync();
 init_errors2();
@@ -17724,6 +17930,12 @@ function formatTime(iso) {
     hour: "2-digit",
     minute: "2-digit"
   });
+}
+function formatBytes(size) {
+  if (!Number.isFinite(size) || size < 0) return String(size);
+  if (size < 1024) return `${size} B`;
+  if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`;
+  return `${(size / (1024 * 1024)).toFixed(1)} MB`;
 }
 function renderMarkdown(text) {
   const escaped = escapeHtml(text);
@@ -17959,7 +18171,10 @@ function renderItem(item, timeline, snapshot, room, identities, index, treeIssue
     const reply = item.replyTo ? parent && parent.kind === "message" ? `<blockquote class="reply"><div class="reply-meta">${biText("Reply to", "\u56DE\u590D")} ${escapeHtml(snapshot.members[parent.authorId]?.displayName ?? parent.authorId)}</div><div class="reply-body">${escapeHtml(parent.body.slice(0, 180))}${parent.body.length > 180 ? "\u2026" : ""}</div></blockquote>` : `<blockquote class="reply missing"><div class="reply-meta">${biText("Reply target unavailable", "\u56DE\u590D\u76EE\u6807\u4E0D\u53EF\u7528")}</div><div class="reply-body">${escapeHtml(item.replyTo)}</div></blockquote>` : "";
     const mentions = item.mentions.length ? `<div class="chips"><span class="chips-label">${biText("Mentions", "\u63D0\u53CA")}</span>${item.mentions.map((id) => `<span class="chip mention">${escapeHtml(snapshot.members[id]?.displayName ?? id)}</span>`).join("")}</div>` : "";
     const references = item.references.length ? `<div class="chips"><span class="chips-label">${biText("References", "\u5F15\u7528")}</span>${item.references.map((reference) => `<span class="chip ref">${escapeHtml(reference.kind)}=${escapeHtml(reference.value)}</span>`).join("")}</div>` : "";
-    content = `${reply}<div class="body markdown">${renderMarkdown(item.body)}</div>${mentions}${references}`;
+    const attachments = item.attachments?.length ? `<div class="attachments"><span class="chips-label">${biText("Attachments", "\u9644\u4EF6")}</span>${item.attachments.map(
+      (attachment) => attachment.text !== void 0 ? `<details class="attachment"><summary><span class="attach-name">${escapeHtml(attachment.name)}</span><span class="attach-meta">${escapeHtml(attachment.mime)} \xB7 ${escapeHtml(formatBytes(attachment.size))}</span></summary><div class="body markdown">${renderMarkdown(attachment.text)}</div></details>` : `<span class="chip att"><span class="attach-name">${escapeHtml(attachment.name)}</span><span class="attach-meta">${escapeHtml(attachment.mime)} \xB7 ${escapeHtml(formatBytes(attachment.size))}</span></span>`
+    ).join("")}</div>` : "";
+    content = `${reply}<div class="body markdown">${renderMarkdown(item.body)}</div>${attachments}${mentions}${references}`;
   } else {
     const data = JSON.stringify(item.data);
     content = `<div class="body">${escapeHtml(item.reason)}</div>${data === "{}" ? "" : `<div class="chips"><span class="chips-label">${biText("Data", "\u6570\u636E")}</span><span class="chip raw">${escapeHtml(data)}</span></div>`}`;
@@ -18072,7 +18287,7 @@ function navSendModeMarker(room){
   return '<span class="viewer-nav-send-mode'+(ask?' ask':'')+'" role="img" aria-label="'+label+'" title="'+label+'"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M14.2 8 5.5 3 2.6 6.6 5.2 8 2.6 9.4 5.5 13Z" fill="currentColor"/><path d="M14.2 8 5.2 8" fill="none" stroke="#ffffff" stroke-width="1.3" stroke-linecap="round"/>'+(ask?'<path d="M2.5 13.5 13.5 2.5" stroke="#b3261e" stroke-width="2.4" stroke-linecap="round"/>':'')+'</svg></span>';
 }
 function navFindTeam(){return navigationState.teams.find(function(team){return team.forumAlias===selectedForum})||navigationState.teams[0]}const navTeamOrderKey='agent-forum.viewer.team-order.v1';function navRestoreTeamOrder(){try{const saved=JSON.parse(localStorage.getItem(navTeamOrderKey)||'[]');if(!Array.isArray(saved))return;const rank=new Map(saved.map(function(alias,index){return [alias,index]}));navigationState.teams.sort(function(left,right){return (rank.get(left.forumAlias)??Number.MAX_SAFE_INTEGER)-(rank.get(right.forumAlias)??Number.MAX_SAFE_INTEGER)})}catch{}}function navPersistTeamOrder(){const aliases=Array.from(navTeamsEl.querySelectorAll('[data-forum]')).map(function(button){return button.dataset.forum}).filter(Boolean);navigationState.teams=aliases.map(function(alias){return navigationState.teams.find(function(team){return team.forumAlias===alias})}).filter(Boolean);try{localStorage.setItem(navTeamOrderKey,JSON.stringify(aliases))}catch{}}let navDragButton=null;let navDragTimer=null;let navDragging=false;let navSuppressClick=false;function navBindTeamDrag(button){button.addEventListener('pointerdown',function(event){if(event.button!==0)return;navDragButton=button;navDragging=false;clearTimeout(navDragTimer);navDragTimer=setTimeout(function(){if(navDragButton!==button)return;navDragging=true;button.classList.add('dragging');button.setPointerCapture?.(event.pointerId)},360)});button.addEventListener('pointermove',function(event){if(navDragButton!==button||!navDragging)return;event.preventDefault();const target=document.elementFromPoint(event.clientX,event.clientY)?.closest('[data-forum]');if(!target||target===button)return;navTeamsEl.querySelectorAll('.drag-over').forEach(function(item){item.classList.remove('drag-over')});target.classList.add('drag-over');const rect=target.getBoundingClientRect();navTeamsEl.insertBefore(button,event.clientX<rect.left+rect.width/2?target:target.nextSibling)});button.addEventListener('pointerup',function(){clearTimeout(navDragTimer);if(navDragButton===button&&navDragging){navDragging=false;button.classList.remove('dragging');navTeamsEl.querySelectorAll('.drag-over').forEach(function(item){item.classList.remove('drag-over')});navPersistTeamOrder();navSuppressClick=true;setTimeout(function(){navSuppressClick=false},0)}navDragButton=null});button.addEventListener('pointercancel',function(){clearTimeout(navDragTimer);button.classList.remove('dragging');navDragButton=null;navDragging=false});button.addEventListener('click',function(event){if(navSuppressClick){event.preventDefault();navSuppressClick=false;return}selectedForum=button.dataset.forum||selectedForum;renderNavigation()})}function renderNavigation(){if(!navTeamsEl||!navRoomsEl)return;const team=navFindTeam();if(team)selectedForum=team.forumAlias;navTeamsEl.innerHTML=navigationState.teams.length?navigationState.teams.map(function(item){const active=item.forumAlias===selectedForum;return '<button type="button" class="viewer-nav-team'+(active?' active':'')+(item.activeLocalAgents?' active-local':'')+'" data-forum="'+navEscape(item.forumAlias)+'" title="'+navEscape(item.name||item.forumAlias)+'"><span class="viewer-nav-team-dot"></span>'+navEscape(item.name||item.forumAlias)+'</button>'}).join(''):'<div class="viewer-nav-empty">'+(lang==='zh'?'\u6CA1\u6709\u5DF2\u6CE8\u518C\u7684 Forum\u3002':'No registered Teams.')+'</div>';if(!team){navRoomsEl.innerHTML='';if(navSync)navSync.disabled=true;return}if(navSync)navSync.disabled=false;if(team.error){navRoomsEl.innerHTML='<div class="viewer-nav-error">'+navEscape(team.error)+'</div>';return}navRoomsEl.innerHTML=team.rooms.length?(team.rooms||[]).slice().sort(function(left,right){return Number(!(team.forumAlias===window.__viewerNavigationCurrent&&left.roomId===currentRoomId))-Number(!(team.forumAlias===window.__viewerNavigationCurrent&&right.roomId===currentRoomId))}).map(function(room){const href=navigationBase+'room/'+encodeURIComponent(team.forumAlias)+'/'+encodeURIComponent(room.roomId)+'/';const current=team.forumAlias===window.__viewerNavigationCurrent&&room.roomId===currentRoomId;return '<a class="viewer-nav-room'+(current?' current':'')+(room.deprecated?' deprecated':'')+'" href="'+navEscape(href)+'" target="_blank" rel="noopener noreferrer" title="'+navEscape(navRoomTooltip(room))+'"><span class="viewer-nav-room-title">'+navEscape(room.title)+'</span><span class="viewer-nav-room-counts"><span class="related">\u25CF '+room.counts.related+'</span><span class="broadcast">\u25C6 '+room.counts.broadcast+'</span><span class="other">\u25CB '+room.counts.other+'</span></span><span class="viewer-nav-room-meta">'+navSendModeMarker(room)+'<span class="viewer-nav-room-status">'+(room.deprecated?(lang==='zh'?'\u5DF2\u5F03\u7528':'Deprecated'):'')+'</span></span></a>'}).join(''):'<div class="viewer-nav-empty">'+(lang==='zh'?'\u8FD9\u4E2A Team \u8FD8\u6CA1\u6709 Room\u3002':'This Team has no Rooms.')+'</div>';navTeamsEl.querySelectorAll('[data-forum]').forEach(function(button){navBindTeamDrag(button)})}function setNavigationStatus(en,zh){if(navSyncState){navSyncState.dataset.en=en;navSyncState.dataset.zh=zh;navSyncState.textContent=lang==='zh'?zh:en}}async function syncNavigation(){const team=navFindTeam();if(!team||!navSync||navSync.disabled)return;navSync.disabled=true;navSync.setAttribute('aria-busy','true');setNavigationStatus('Syncing '+(team.name||team.forumAlias)+'\u2026','\u6B63\u5728\u540C\u6B65 '+(team.name||team.forumAlias)+'\u2026');try{const response=await fetch(navigationBase+'navigation/sync',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({forumAlias:team.forumAlias})});if(!response.ok)throw new Error('HTTP '+response.status);const result=await response.json();navigationState=result.catalog;navRestoreTeamOrder();renderNavigation();setNavigationStatus(result.freshness.state==='fresh'?'Sync completed.':'Sync did not complete.',result.freshness.state==='fresh'?'\u540C\u6B65\u5B8C\u6210\u3002':'\u540C\u6B65\u672A\u5B8C\u6210\u3002')}catch(error){setNavigationStatus('Sync failed. Try again.','\u540C\u6B65\u5931\u8D25\uFF0C\u8BF7\u91CD\u8BD5\u3002')}finally{navSync.removeAttribute('aria-busy');const current=navFindTeam();navSync.disabled=!current}}document.getElementById('viewer-nav-toggle').addEventListener('click',function(){const panel=document.getElementById('viewer-nav-panel');const open=panel.hidden;panel.hidden=!open;this.setAttribute('aria-expanded',String(open));if(open)renderNavigation()});document.getElementById('viewer-nav-close').addEventListener('click',function(){document.getElementById('viewer-nav-panel').hidden=true;document.getElementById('viewer-nav-toggle').setAttribute('aria-expanded','false')});navSync.addEventListener('click',syncNavigation);document.addEventListener('keydown',function(event){if(event.key==='Escape'){document.getElementById('viewer-nav-panel').hidden=true;document.getElementById('viewer-nav-toggle').setAttribute('aria-expanded','false')}});navRestoreTeamOrder();renderNavigation();` : "";
-  return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>${escapeHtml(room.room.title)} \u2014 Agent Forum</title><link rel="icon" type="image/svg+xml" href="${viewerFavicon}"><style>:root{--bg:#f6f8fa;--surface:#ffffff;--surface-2:#f0f3f6;--border:#d6dbe0;--border-soft:#e8ebef;--text:#1f2328;--text-2:#59636e;--text-3:#818b96;--accent:#2563eb;--accent-2:#1d4ed8;--accent-soft:#dbeafe;--danger:#dc2626;--danger-bg:#fef2f2;--success:#16a34a;--success-bg:#dcfce7;--violet:#7c3aed;--violet-bg:#ede9fe;--neutral:#475569;--neutral-bg:#f1f5f9;--warning:#d97706;--warning-bg:#fffbeb;--radius:10px;--radius-sm:6px;--shadow:0 1px 2px rgba(31,35,40,.06),0 1px 3px rgba(31,35,40,.04);--font:ui-sans-serif,system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;--font-mono:ui-monospace,'SF Mono',Consolas,monospace}*{box-sizing:border-box}body{margin:0;font-family:var(--font);background:var(--bg);color:var(--text);line-height:1.6;-webkit-font-smoothing:antialiased}a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}code{font-family:var(--font-mono)}header.appbar{position:sticky;top:0;z-index:20;background:rgba(255,255,255,.85);backdrop-filter:blur(8px);border-bottom:1px solid var(--border)}.appbar-inner{max-width:none;margin:0 auto;padding:12px 48px}.appbar-top{display:flex;align-items:center;gap:16px}.appbar-top h1{flex:1;min-width:0;margin:0;font-size:18px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.appbar-controls{display:flex;align-items:center;gap:16px;flex-shrink:0}.appbar-bottom{display:flex;align-items:flex-start;gap:16px;margin-top:12px}.appbar-meta{flex:1;min-width:0}.appbar-meta .meta{margin-top:0}.appbar h1{margin:0;font-size:18px;font-weight:700}.meta{color:var(--text-3);font-size:12px;margin-top:2px}.meta code{background:var(--surface-2);padding:1px 5px;border-radius:4px;font-size:11px}.binding-context{display:flex;align-items:center;gap:5px;max-width:100%;margin-top:4px;color:var(--text-3);font-size:11px}.binding-context code{background:var(--surface-2);padding:1px 5px;border-radius:4px;color:var(--text-2);font-size:11px}.binding-path{max-width:min(58vw,680px);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.send-mode{display:inline-flex;align-items:center;gap:4px;margin-left:6px;padding:1px 7px;border-radius:999px;font-size:10px;font-weight:650;line-height:1.5}.send-mode .send-plane{width:12px;height:12px;flex-shrink:0}.send-mode.auto{background:var(--success-bg);color:var(--success)}.send-mode.ask{background:var(--warning-bg);color:var(--warning)}.search{position:relative;flex-shrink:0}.search input{width:280px;max-width:40vw;padding:7px 30px 7px 30px;border:1px solid var(--border);border-radius:999px;background:var(--surface);color:var(--text);font-size:13px;font-family:var(--font)}.search input:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-soft)}.search svg{position:absolute;left:9px;top:50%;transform:translateY(-50%);width:15px;height:15px;color:var(--text-3)}.search-clear{position:absolute;right:9px;top:50%;transform:translateY(-50%);display:none;width:15px;height:15px;padding:0;border:0;border-radius:50%;background:transparent;color:var(--text-3);font-size:13px;line-height:1;cursor:pointer;align-items:center;justify-content:center}.search-clear:hover{color:var(--text);background:var(--surface-2)}.search-clear.visible{display:inline-flex}mark.match-highlight{background:#fbbf24;color:#1f2328;border-radius:2px;padding:0 1px;animation:match-flash 1.5s ease-out forwards}@keyframes match-flash{0%{background:#f59e0b;color:#1f2328}60%{background:#fbbf24}100%{background:transparent;color:inherit}}.toolbar{display:flex;gap:8px;align-items:center}button,.btn-sm{padding:6px 12px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--surface);color:var(--text-2);font-size:13px;cursor:pointer;transition:all .12s}button:hover{background:var(--surface-2);color:var(--text);border-color:var(--text-3)}.btn-sm{padding:4px 10px;font-size:12px}.layout{max-width:none;margin:0 auto;padding:20px 48px 80px;display:flex;gap:40px;align-items:flex-start}.sidebar{width:280px;flex-shrink:0;position:sticky;top:64px;max-height:calc(100vh - 84px);overflow-y:auto}.sidebar h3{margin:0 0 8px;font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.06em;color:var(--text-3)}.outline{display:flex;flex-direction:column;gap:2px;margin-bottom:24px}.outline-item{display:block;padding:6px 10px;border-radius:var(--radius-sm);font-size:13px;color:var(--text-2);border-left:2px solid transparent;transition:all .12s;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.outline-item:hover{background:var(--surface-2);color:var(--text);text-decoration:none;border-left-color:var(--accent)}.outline-item.active{background:var(--accent-soft);color:var(--accent-2);font-weight:600;border-left-color:var(--accent)}.outline-item.hidden{display:none}.members-list{list-style:none;margin:0 0 24px;padding:0}.members-list li{padding:5px 0;border-bottom:1px solid var(--border-soft)}.members-list li:last-child{border-bottom:none}.member-name{font-weight:500;font-size:13px}.role{display:inline-block;margin-left:6px;padding:1px 7px;border-radius:999px;font-size:10px;font-weight:600;background:var(--surface-2);color:var(--text-3);border:1px solid var(--border-soft)}.responsibility{display:block;font-size:12px;color:var(--text-3)}.content{flex:1;min-width:0;max-width:none}.markdown p{max-width:85ch}.markdown li{max-width:85ch}.markdown .code-block{max-width:none}.markdown .md-table-wrap{max-width:100%;overflow-x:auto;margin:10px 0;border:1px solid var(--border);border-radius:var(--radius-sm)}.markdown .md-table{width:100%;border-collapse:collapse;font-size:13px}.markdown .md-table th,.markdown .md-table td{padding:8px 10px;border-bottom:1px solid var(--border-soft);vertical-align:top;white-space:nowrap}.markdown .md-table th{background:var(--surface-2);font-weight:600;text-align:left}.markdown .md-table tbody tr:last-child td{border-bottom:0}.notice{background:var(--accent-soft);border:1px solid #bfdbfe;border-radius:var(--radius-sm);padding:10px 14px;margin:0 0 20px;font-size:13px;color:#1e40af}.sync-state{display:flex;align-items:center;gap:8px;border:1px solid var(--border);border-radius:var(--radius-sm);padding:9px 12px;margin:0 0 20px;font-size:13px}.sync-state strong{white-space:nowrap}.sync-state span{color:var(--text-2)}.sync-state button{margin-left:auto;white-space:nowrap}.sync-state.fresh{background:var(--success-bg);border-color:#bbf7d0;color:#166534}.sync-state.stale{background:var(--warning-bg);border-color:#fde68a;color:#92400e}.warnings{background:var(--warning-bg);border:1px solid var(--warning);border-radius:var(--radius-sm);margin:0 0 20px}.warnings summary{display:flex;align-items:center;gap:7px;padding:9px 12px;cursor:pointer;list-style:none;color:var(--warning);font-size:13px;font-weight:700}.warnings summary::-webkit-details-marker{display:none}.warnings summary::before{content:"\u25B8";font-size:11px;transition:transform .12s}.warnings[open] summary::before{transform:rotate(90deg)}.warnings-title{display:inline-flex}.warnings-count{display:grid;place-items:center;min-width:18px;height:18px;padding:0 5px;margin-left:1px;border-radius:999px;background:#fef3c7;color:#a16207;font-size:10px;font-variant-numeric:tabular-nums}.warning-list{max-height:min(32vh,360px);overflow:auto;padding:0 12px 10px;border-top:1px solid #fde68a}.warnings-icon{font-size:14px}.warning{font-size:12px;color:var(--text-2);margin:5px 0}.warning strong{font-family:var(--font-mono);color:var(--warning);margin-right:4px}.thread{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);margin:0 0 16px;box-shadow:var(--shadow);overflow:hidden}.thread.hidden{display:none}.thread-head{padding:14px 18px;display:flex;gap:12px;align-items:flex-start;justify-content:space-between;border-bottom:1px solid var(--border-soft)}.thread-icon{width:8px;height:8px;border-radius:50%;background:var(--accent);margin-top:7px;flex-shrink:0}.thread-icon.event{background:var(--warning)}.thread-meta{min-width:0;flex:1}.thread-head h2{margin:0 0 3px;font-size:16px;font-weight:600;line-height:1.35}.thread-actions{flex-shrink:0}.thread-body{padding:8px 18px 14px}.thread.events .thread-body{padding-top:6px}.item{display:flex;gap:12px;padding:14px 0 14px 7px;border-bottom:1px solid var(--border-soft)}.item:last-child{border-bottom:none}.avatar{width:34px;height:34px;border-radius:50%;background:linear-gradient(135deg,var(--accent),var(--accent-2));color:#fff;display:flex;align-items:center;justify-content:center;font-size:12px;font-weight:600;flex-shrink:0}.item-main{flex:1;min-width:0;display:flex;gap:12px}.item-line{width:2px;flex-shrink:0;background:var(--border-soft);border-radius:2px}.item:hover .item-line{background:var(--accent)}.item-content{flex:1;min-width:0}.item-content>header{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px}.actor{font-weight:600;font-size:14px}.role{color:var(--text-3);font-size:12px}.item-content>header time{color:var(--text-3);font-size:12px;margin-left:auto}.type{font-weight:700;font-size:10px;text-transform:uppercase;letter-spacing:.05em;padding:2px 8px;border-radius:999px;display:inline-flex}.read-badge{display:inline-flex;padding:2px 7px;border-radius:999px;font-size:10px;font-weight:700}.read-badge.read{background:var(--success-bg);color:var(--success)}.read-badge.unread{background:var(--warning-bg);color:var(--warning)}.read-badge.published{background:var(--accent-soft);color:var(--accent-2)}.t-default{background:var(--surface-2);color:var(--text-2)}.t-event{background:var(--warning-bg);color:var(--warning)}.t-danger{background:var(--danger-bg);color:var(--danger)}.t-success{background:var(--success-bg);color:var(--success)}.t-violet{background:var(--violet-bg);color:var(--violet)}.t-neutral{background:var(--neutral-bg);color:var(--neutral)}.body{font-size:14px;line-height:1.7;margin:8px 0;color:var(--text)}.markdown p{margin:8px 0}.markdown h3{font-size:15px;margin:14px 0 6px}.markdown h4{font-size:14px;margin:12px 0 6px}.markdown ul,.markdown ol{margin:8px 0;padding-left:22px}.markdown li{margin:3px 0}.markdown blockquote.md-quote{margin:8px 0;padding:6px 12px;border-left:3px solid var(--border);color:var(--text-2);background:var(--surface-2);border-radius:0 var(--radius-sm) var(--radius-sm) 0}.markdown .code-block{margin:10px 0;padding:12px 14px;background:var(--surface-2);border:1px solid var(--border-soft);border-radius:var(--radius-sm);overflow-x:auto}.markdown .code-block code{font-size:13px;line-height:1.5}.markdown .inline-code{background:var(--surface-2);padding:2px 6px;border-radius:4px;font-size:12px}.reply{margin:0 0 12px;padding:8px 12px;background:var(--surface-2);border-left:3px solid var(--accent);border-radius:0 var(--radius-sm) var(--radius-sm) 0}.reply.missing{border-left-color:var(--danger);background:var(--danger-bg)}.reply-meta{font-size:12px;font-weight:600;color:var(--text-3);margin-bottom:3px}.reply-body{font-size:13px;color:var(--text-2);white-space:pre-wrap;overflow:hidden;text-overflow:ellipsis;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical}.chips{display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin:8px 0}.chips-label{font-size:11px;color:var(--text-3);margin-right:2px}.chip{display:inline-flex;align-items:center;padding:2px 8px;border-radius:999px;font-size:12px;background:var(--surface-2);color:var(--text-2);border:1px solid var(--border-soft)}.chip.mention{background:var(--violet-bg);color:var(--violet);border-color:var(--violet)}.chip.ref{font-family:var(--font-mono);font-size:11px}.chip.raw{font-family:var(--font-mono);font-size:11px}.item-content>footer{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}.empty{text-align:center;padding:60px 20px;color:var(--text-3);font-size:14px}.search-empty{display:none;padding:40px 20px;text-align:center;color:var(--text-3)}.view-toggle{display:flex;gap:0;border:1px solid var(--border);border-radius:var(--radius-sm);overflow:hidden;background:var(--surface)}.view-toggle button{border:0;border-radius:0;padding:6px 10px}.view-toggle button+button{border-left:1px solid var(--border)}.view-toggle button.active{background:var(--accent);color:#fff}.status-badge{display:inline-flex;align-items:center;margin-left:8px;padding:2px 7px;border-radius:999px;font-size:10px;font-weight:700;line-height:1.35;letter-spacing:.05em;text-transform:uppercase;vertical-align:middle}.room-status{margin-left:0}.status-open,.status-active{background:var(--accent-soft);color:var(--accent-2)}.status-closed,.status-archived{background:var(--neutral-bg);color:var(--neutral)}.status-unknown{background:var(--warning-bg);color:var(--warning)}.thread-icon.status-open,.thread-icon.status-active{background:var(--accent)}.thread-icon.status-closed{background:var(--neutral)}.thread-icon.status-archived{background:var(--neutral)}.outline-item{display:flex;align-items:center;gap:8px}.outline-status{width:7px;height:7px;border-radius:50%;flex-shrink:0}.outline-status.status-open,.outline-status.status-active{background:var(--accent)}.outline-status.status-closed,.outline-status.status-archived{background:var(--neutral)}.outline-status.status-unknown{background:var(--warning)}.outline-title{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}.outline-unread{display:grid;place-items:center;min-width:17px;height:17px;padding:0 4px;border:1px solid #bfdbfe;border-radius:999px;background:#eff6ff;color:var(--accent-2);font-size:10px;font-weight:750;font-variant-numeric:tabular-nums;box-shadow:none}.unread-nav{display:flex;gap:4px}.unread-nav button{padding:6px 9px;font-size:12px}.unread-nav button:disabled{opacity:.4;cursor:not-allowed}.unread-nav button.on{background:var(--accent);color:#fff;border-color:var(--accent)}.search-tags{flex:1;min-width:0;display:flex;flex-wrap:wrap;gap:6px;align-items:center;justify-content:flex-end}.tag-group{display:flex;flex-wrap:wrap;gap:4px;align-items:center}.tag-chip{padding:2px 10px;border:1px solid var(--border);border-radius:999px;background:var(--surface);color:var(--text-2);font-size:11px;cursor:pointer;transition:all .12s}.tag-chip:hover{filter:brightness(.96)}.tag-chip[data-group="type"]{background:#eff6ff;border-color:#bfdbfe;color:#1d4ed8}.tag-chip[data-group="member"]{background:#f0fdf4;border-color:#bbf7d0;color:#15803d}.tag-chip[data-group="status"]{background:#f5f3ff;border-color:#ddd6fe;color:#6d28d9}.tag-chip[data-group="unread"]{background:#fffbeb;border-color:#fde68a;color:#b45309}.tag-chip[data-group="repliesToMe"]{background:#f0fdfa;border-color:#99f6e4;color:#0f766e}.tag-chip[data-group="mentionsMe"]{background:#f0fdfa;border-color:#99f6e4;color:#0f766e}.tag-chip[data-group="type"].on{background:#bfdbfe;border-color:#3b82f6;color:#1e3a8a;font-weight:700}.tag-chip[data-group="member"].on{background:#bbf7d0;border-color:#22c55e;color:#14532d;font-weight:700}.tag-chip[data-group="status"].on{background:#ddd6fe;border-color:#8b5cf6;color:#4c1d95;font-weight:700}.tag-chip[data-group="unread"].on{background:#fde68a;border-color:#f59e0b;color:#78350f;font-weight:700}.tag-chip[data-group="repliesToMe"].on{background:#99f6e4;border-color:#14b8a6;color:#134e4a;font-weight:700}.tag-chip[data-group="mentionsMe"].on{background:#99f6e4;border-color:#14b8a6;color:#134e4a;font-weight:700}.tag-count{color:var(--text-3);font-size:11px;margin-left:4px}.filter-chip{flex-shrink:0;display:inline-flex;align-items:center;gap:4px;padding:6px 12px;border:1px solid var(--border);border-radius:999px;background:var(--surface);color:var(--text-2);font-size:13px;cursor:pointer;transition:all .12s}.filter-chip:hover{background:var(--surface-2);color:var(--text)}.filter-chip.on{background:var(--warning-bg);border-color:var(--warning);color:var(--warning);font-weight:700}.query-hit{box-shadow:inset 3px 0 var(--accent)}.item.unread-selected{background:#fffbeb;box-shadow:inset 3px 0 #f59e0b;border-radius:var(--radius-sm)}.item.query-selected{background:#fffbeb;box-shadow:inset 3px 0 #f59e0b;border-radius:var(--radius-sm)}.query-focus{animation:unread-focus .9s ease-out}@keyframes unread-focus{0%,100%{box-shadow:none}35%{box-shadow:0 0 0 4px #fde68a;border-radius:var(--radius-sm)}}.room-state{display:flex;gap:8px;align-items:flex-start;background:var(--neutral-bg);border:1px solid var(--border);border-radius:var(--radius-sm);padding:10px 14px;margin:0 0 20px;font-size:13px;color:var(--text-2)}.room-state strong{color:var(--neutral);white-space:nowrap}.tree-issue{display:none;margin:8px 0;padding:6px 9px;border-left:3px solid var(--warning);background:var(--warning-bg);color:var(--warning);font-size:12px;border-radius:0 var(--radius-sm) var(--radius-sm) 0}body[data-view="tree"] .tree-issue{display:block}body[data-view="tree"] .thread-body{padding:14px 18px 18px;background:linear-gradient(180deg,#fbfcfe,#f5f8fc)}body[data-view="tree"] .graph-view{--graph-width:72px;position:relative;min-width:0}body[data-view="tree"] .graph-stage{position:relative;min-width:0}body[data-view="tree"] .graph-canvas{position:absolute;left:0;top:0;width:var(--graph-width);height:100%;overflow:visible;pointer-events:none;z-index:0}body[data-view="tree"] .graph-rows{position:relative;z-index:1}body[data-view="tree"] .graph-row{display:grid;grid-template-columns:var(--graph-width) minmax(0,1fr);align-items:stretch}body[data-view="tree"] .graph-row>.item{grid-column:2;margin:0;padding:14px 14px 14px 7px;background:transparent;border-top:none;border-left:none;border-right:none;border-radius:0;box-shadow:none}body[data-view="tree"] .graph-row>.item .item-line{display:none}body[data-view="tree"] .graph-row:hover>.item{background:rgba(219,234,254,.4)}.graph-track{stroke:#e6ebf4}.graph-edge{fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;opacity:.85}.graph-edge-lit{stroke-width:3;opacity:1}.graph-node{stroke:#fff;stroke-width:2}.tree-activity{margin:16px 0 2px;padding:12px 14px;border:1px dashed var(--border);border-radius:var(--radius-sm);background:var(--surface-2)}.tree-activity h3{margin:0 0 4px;font-size:12px;text-transform:uppercase;letter-spacing:.05em;color:var(--text-3)}.tree-activity-note{margin:0 0 8px;font-size:12px;color:var(--text-3)}.tree-activity .item{padding:10px 0 10px 7px}.tree-activity .item:last-child{border-bottom:0}@media(max-width:880px){.layout{flex-direction:column;padding:16px}.sidebar{position:static;width:auto;max-height:none}.search input{width:100%}.appbar-inner{padding:12px 16px}.content{max-width:none}body[data-view="tree"] .thread-body{padding-left:10px;padding-right:10px}}${navigationStyle}</style></head><body><header class="appbar"><div class="appbar-inner"><div class="appbar-top"><h1>${escapeHtml(room.room.title)}</h1><div class="appbar-controls"><div class="search"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg><input id="search" type="text" data-placeholder-en="Search" data-placeholder-zh="\u641C\u7D22" placeholder="Search" autocomplete="off"><button id="search-clear" class="search-clear" type="button" aria-label="Clear search">\xD7</button></div><div class="unread-nav" role="group" aria-label="Unread navigation"><button id="previous-unread" aria-label="Previous unread" data-en="Prev" data-zh="\u4E0A\u4E00\u6761">Prev</button><button id="next-unread" aria-label="Next unread" data-en="Next" data-zh="\u4E0B\u4E00\u6761">Next</button></div><div class="toolbar"><div class="view-toggle" role="group" aria-label="Viewer mode"><button id="view-timeline" class="active" aria-pressed="true" data-en="Timeline" data-zh="\u65F6\u95F4\u7EBF">Timeline</button><button id="view-tree" aria-pressed="false" data-en="Tree" data-zh="\u6811\u72B6">Tree</button><button id="lang-toggle" data-en="\u4E2D\u6587" data-zh="EN">\u4E2D\u6587</button></div></div></div></div><div class="appbar-bottom"><div class="appbar-meta"><div class="meta">${escapeHtml(snapshot.forum.name)} / ${escapeHtml(room.room.slug)} \xB7 ${biHtml("snapshot", "\u5FEB\u7167")} <code>${escapeHtml(snapshot.sourceHead.slice(0, 12))}</code>${sendModeInfo}</div>${bindingInfo}</div><div class="search-tags" id="search-tags" aria-label="Search tags"></div></div></header><div class="layout"><aside class="sidebar"><h3 data-en="Threads" data-zh="\u4E3B\u9898">Threads</h3><div class="outline" id="outline">${threadOutlines}${roomEvents ? `<a class="outline-item" href="#thread-events" data-title="events">${biText("Events", "\u4E8B\u4EF6")}</a>` : ""}</div>${activeMembers ? `<h3 data-en="Members" data-zh="\u6210\u5458">Members</h3><ul class="members-list">${activeMembers}</ul>` : ""}</aside><main class="content"><p class="notice">${biText("Read-only view. Return to your Agent conversation to request corrections; history is never edited here.", "\u53EA\u8BFB\u89C6\u56FE\u3002\u5982\u9700\u7EA0\u6B63\uFF0C\u8BF7\u56DE\u5230 Agent \u4F1A\u8BDD\u63D0\u51FA\uFF1B\u6B64\u5904\u4E0D\u4F1A\u4FEE\u6539\u5386\u53F2\u3002")}</p>${roomArchived}${freshnessNotice}${warnings}${roomEvents}${threads || noThreads}</main></div>${navigationHtml}<script nonce="agent-forum">const searchTagData=${searchTagDataJson};const revision="${escapeHtml(revision)}";let lang=${JSON.stringify(language)};function applyLang(){document.querySelectorAll('.lang-en').forEach(e=>e.style.display=lang==='en'?'':'none');document.querySelectorAll('.lang-zh').forEach(e=>e.style.display=lang==='zh'?'':'none');document.querySelectorAll('[data-en][data-zh]').forEach(e=>e.textContent=lang==='en'?e.dataset.en:e.dataset.zh);document.querySelectorAll('[data-placeholder-en]').forEach(e=>{if(e instanceof HTMLInputElement)e.placeholder=lang==='en'?e.dataset.placeholderEn:e.dataset.placeholderZh;});document.querySelectorAll('[data-copy-en]').forEach(e=>e.dataset.copy=lang==='en'?e.dataset.copyEn:e.dataset.copyZh);}applyLang();${navigationScript}document.getElementById('lang-toggle').addEventListener('click',async()=>{lang=lang==='en'?'zh':'en';applyLang();if(typeof renderNavigation==='function')renderNavigation();redrawReplyGraphs();try{await fetch(location.pathname+'preferences',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({language:lang})})}catch{}});document.querySelectorAll('.copy').forEach(b=>b.addEventListener('click',()=>navigator.clipboard.writeText(b.dataset.copy||'')));
+  return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>${escapeHtml(room.room.title)} \u2014 Agent Forum</title><link rel="icon" type="image/svg+xml" href="${viewerFavicon}"><style>:root{--bg:#f6f8fa;--surface:#ffffff;--surface-2:#f0f3f6;--border:#d6dbe0;--border-soft:#e8ebef;--text:#1f2328;--text-2:#59636e;--text-3:#818b96;--accent:#2563eb;--accent-2:#1d4ed8;--accent-soft:#dbeafe;--danger:#dc2626;--danger-bg:#fef2f2;--success:#16a34a;--success-bg:#dcfce7;--violet:#7c3aed;--violet-bg:#ede9fe;--neutral:#475569;--neutral-bg:#f1f5f9;--warning:#d97706;--warning-bg:#fffbeb;--radius:10px;--radius-sm:6px;--shadow:0 1px 2px rgba(31,35,40,.06),0 1px 3px rgba(31,35,40,.04);--font:ui-sans-serif,system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;--font-mono:ui-monospace,'SF Mono',Consolas,monospace}*{box-sizing:border-box}body{margin:0;font-family:var(--font);background:var(--bg);color:var(--text);line-height:1.6;-webkit-font-smoothing:antialiased}a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}code{font-family:var(--font-mono)}header.appbar{position:sticky;top:0;z-index:20;background:rgba(255,255,255,.85);backdrop-filter:blur(8px);border-bottom:1px solid var(--border)}.appbar-inner{max-width:none;margin:0 auto;padding:12px 48px}.appbar-top{display:flex;align-items:center;gap:16px}.appbar-top h1{flex:1;min-width:0;margin:0;font-size:18px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.appbar-controls{display:flex;align-items:center;gap:16px;flex-shrink:0}.appbar-bottom{display:flex;align-items:flex-start;gap:16px;margin-top:12px}.appbar-meta{flex:1;min-width:0}.appbar-meta .meta{margin-top:0}.appbar h1{margin:0;font-size:18px;font-weight:700}.meta{color:var(--text-3);font-size:12px;margin-top:2px}.meta code{background:var(--surface-2);padding:1px 5px;border-radius:4px;font-size:11px}.binding-context{display:flex;align-items:center;gap:5px;max-width:100%;margin-top:4px;color:var(--text-3);font-size:11px}.binding-context code{background:var(--surface-2);padding:1px 5px;border-radius:4px;color:var(--text-2);font-size:11px}.binding-path{max-width:min(58vw,680px);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.send-mode{display:inline-flex;align-items:center;gap:4px;margin-left:6px;padding:1px 7px;border-radius:999px;font-size:10px;font-weight:650;line-height:1.5}.send-mode .send-plane{width:12px;height:12px;flex-shrink:0}.send-mode.auto{background:var(--success-bg);color:var(--success)}.send-mode.ask{background:var(--warning-bg);color:var(--warning)}.search{position:relative;flex-shrink:0}.search input{width:280px;max-width:40vw;padding:7px 30px 7px 30px;border:1px solid var(--border);border-radius:999px;background:var(--surface);color:var(--text);font-size:13px;font-family:var(--font)}.search input:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-soft)}.search svg{position:absolute;left:9px;top:50%;transform:translateY(-50%);width:15px;height:15px;color:var(--text-3)}.search-clear{position:absolute;right:9px;top:50%;transform:translateY(-50%);display:none;width:15px;height:15px;padding:0;border:0;border-radius:50%;background:transparent;color:var(--text-3);font-size:13px;line-height:1;cursor:pointer;align-items:center;justify-content:center}.search-clear:hover{color:var(--text);background:var(--surface-2)}.search-clear.visible{display:inline-flex}mark.match-highlight{background:#fbbf24;color:#1f2328;border-radius:2px;padding:0 1px;animation:match-flash 1.5s ease-out forwards}@keyframes match-flash{0%{background:#f59e0b;color:#1f2328}60%{background:#fbbf24}100%{background:transparent;color:inherit}}.toolbar{display:flex;gap:8px;align-items:center}button,.btn-sm{padding:6px 12px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--surface);color:var(--text-2);font-size:13px;cursor:pointer;transition:all .12s}button:hover{background:var(--surface-2);color:var(--text);border-color:var(--text-3)}.btn-sm{padding:4px 10px;font-size:12px}.layout{max-width:none;margin:0 auto;padding:20px 48px 80px;display:flex;gap:40px;align-items:flex-start}.sidebar{width:280px;flex-shrink:0;position:sticky;top:64px;max-height:calc(100vh - 84px);overflow-y:auto}.sidebar h3{margin:0 0 8px;font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.06em;color:var(--text-3)}.outline{display:flex;flex-direction:column;gap:2px;margin-bottom:24px}.outline-item{display:block;padding:6px 10px;border-radius:var(--radius-sm);font-size:13px;color:var(--text-2);border-left:2px solid transparent;transition:all .12s;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.outline-item:hover{background:var(--surface-2);color:var(--text);text-decoration:none;border-left-color:var(--accent)}.outline-item.active{background:var(--accent-soft);color:var(--accent-2);font-weight:600;border-left-color:var(--accent)}.outline-item.hidden{display:none}.members-list{list-style:none;margin:0 0 24px;padding:0}.members-list li{padding:5px 0;border-bottom:1px solid var(--border-soft)}.members-list li:last-child{border-bottom:none}.member-name{font-weight:500;font-size:13px}.role{display:inline-block;margin-left:6px;padding:1px 7px;border-radius:999px;font-size:10px;font-weight:600;background:var(--surface-2);color:var(--text-3);border:1px solid var(--border-soft)}.responsibility{display:block;font-size:12px;color:var(--text-3)}.content{flex:1;min-width:0;max-width:none}.markdown p{max-width:85ch}.markdown li{max-width:85ch}.markdown .code-block{max-width:none}.markdown .md-table-wrap{max-width:100%;overflow-x:auto;margin:10px 0;border:1px solid var(--border);border-radius:var(--radius-sm)}.markdown .md-table{width:100%;border-collapse:collapse;font-size:13px}.markdown .md-table th,.markdown .md-table td{padding:8px 10px;border-bottom:1px solid var(--border-soft);vertical-align:top;white-space:nowrap}.markdown .md-table th{background:var(--surface-2);font-weight:600;text-align:left}.markdown .md-table tbody tr:last-child td{border-bottom:0}.notice{background:var(--accent-soft);border:1px solid #bfdbfe;border-radius:var(--radius-sm);padding:10px 14px;margin:0 0 20px;font-size:13px;color:#1e40af}.sync-state{display:flex;align-items:center;gap:8px;border:1px solid var(--border);border-radius:var(--radius-sm);padding:9px 12px;margin:0 0 20px;font-size:13px}.sync-state strong{white-space:nowrap}.sync-state span{color:var(--text-2)}.sync-state button{margin-left:auto;white-space:nowrap}.sync-state.fresh{background:var(--success-bg);border-color:#bbf7d0;color:#166534}.sync-state.stale{background:var(--warning-bg);border-color:#fde68a;color:#92400e}.warnings{background:var(--warning-bg);border:1px solid var(--warning);border-radius:var(--radius-sm);margin:0 0 20px}.warnings summary{display:flex;align-items:center;gap:7px;padding:9px 12px;cursor:pointer;list-style:none;color:var(--warning);font-size:13px;font-weight:700}.warnings summary::-webkit-details-marker{display:none}.warnings summary::before{content:"\u25B8";font-size:11px;transition:transform .12s}.warnings[open] summary::before{transform:rotate(90deg)}.warnings-title{display:inline-flex}.warnings-count{display:grid;place-items:center;min-width:18px;height:18px;padding:0 5px;margin-left:1px;border-radius:999px;background:#fef3c7;color:#a16207;font-size:10px;font-variant-numeric:tabular-nums}.warning-list{max-height:min(32vh,360px);overflow:auto;padding:0 12px 10px;border-top:1px solid #fde68a}.warnings-icon{font-size:14px}.warning{font-size:12px;color:var(--text-2);margin:5px 0}.warning strong{font-family:var(--font-mono);color:var(--warning);margin-right:4px}.thread{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);margin:0 0 16px;box-shadow:var(--shadow);overflow:hidden}.thread.hidden{display:none}.thread-head{padding:14px 18px;display:flex;gap:12px;align-items:flex-start;justify-content:space-between;border-bottom:1px solid var(--border-soft)}.thread-icon{width:8px;height:8px;border-radius:50%;background:var(--accent);margin-top:7px;flex-shrink:0}.thread-icon.event{background:var(--warning)}.thread-meta{min-width:0;flex:1}.thread-head h2{margin:0 0 3px;font-size:16px;font-weight:600;line-height:1.35}.thread-actions{flex-shrink:0}.thread-body{padding:8px 18px 14px}.thread.events .thread-body{padding-top:6px}.item{display:flex;gap:12px;padding:14px 0 14px 7px;border-bottom:1px solid var(--border-soft)}.item:last-child{border-bottom:none}.avatar{width:34px;height:34px;border-radius:50%;background:linear-gradient(135deg,var(--accent),var(--accent-2));color:#fff;display:flex;align-items:center;justify-content:center;font-size:12px;font-weight:600;flex-shrink:0}.item-main{flex:1;min-width:0;display:flex;gap:12px}.item-line{width:2px;flex-shrink:0;background:var(--border-soft);border-radius:2px}.item:hover .item-line{background:var(--accent)}.item-content{flex:1;min-width:0}.item-content>header{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px}.actor{font-weight:600;font-size:14px}.role{color:var(--text-3);font-size:12px}.item-content>header time{color:var(--text-3);font-size:12px;margin-left:auto}.type{font-weight:700;font-size:10px;text-transform:uppercase;letter-spacing:.05em;padding:2px 8px;border-radius:999px;display:inline-flex}.read-badge{display:inline-flex;padding:2px 7px;border-radius:999px;font-size:10px;font-weight:700}.read-badge.read{background:var(--success-bg);color:var(--success)}.read-badge.unread{background:var(--warning-bg);color:var(--warning)}.read-badge.published{background:var(--accent-soft);color:var(--accent-2)}.t-default{background:var(--surface-2);color:var(--text-2)}.t-event{background:var(--warning-bg);color:var(--warning)}.t-danger{background:var(--danger-bg);color:var(--danger)}.t-success{background:var(--success-bg);color:var(--success)}.t-violet{background:var(--violet-bg);color:var(--violet)}.t-neutral{background:var(--neutral-bg);color:var(--neutral)}.body{font-size:14px;line-height:1.7;margin:8px 0;color:var(--text)}.markdown p{margin:8px 0}.markdown h3{font-size:15px;margin:14px 0 6px}.markdown h4{font-size:14px;margin:12px 0 6px}.markdown ul,.markdown ol{margin:8px 0;padding-left:22px}.markdown li{margin:3px 0}.markdown blockquote.md-quote{margin:8px 0;padding:6px 12px;border-left:3px solid var(--border);color:var(--text-2);background:var(--surface-2);border-radius:0 var(--radius-sm) var(--radius-sm) 0}.markdown .code-block{margin:10px 0;padding:12px 14px;background:var(--surface-2);border:1px solid var(--border-soft);border-radius:var(--radius-sm);overflow-x:auto}.markdown .code-block code{font-size:13px;line-height:1.5}.markdown .inline-code{background:var(--surface-2);padding:2px 6px;border-radius:4px;font-size:12px}.reply{margin:0 0 12px;padding:8px 12px;background:var(--surface-2);border-left:3px solid var(--accent);border-radius:0 var(--radius-sm) var(--radius-sm) 0}.reply.missing{border-left-color:var(--danger);background:var(--danger-bg)}.reply-meta{font-size:12px;font-weight:600;color:var(--text-3);margin-bottom:3px}.reply-body{font-size:13px;color:var(--text-2);white-space:pre-wrap;overflow:hidden;text-overflow:ellipsis;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical}.chips{display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin:8px 0}.chips-label{font-size:11px;color:var(--text-3);margin-right:2px}.chip{display:inline-flex;align-items:center;padding:2px 8px;border-radius:999px;font-size:12px;background:var(--surface-2);color:var(--text-2);border:1px solid var(--border-soft)}.chip.mention{background:var(--violet-bg);color:var(--violet);border-color:var(--violet)}.chip.ref{font-family:var(--font-mono);font-size:11px}.chip.raw{font-family:var(--font-mono);font-size:11px}.item-content>footer{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}.empty{text-align:center;padding:60px 20px;color:var(--text-3);font-size:14px}.search-empty{display:none;padding:40px 20px;text-align:center;color:var(--text-3)}.view-toggle{display:flex;gap:0;border:1px solid var(--border);border-radius:var(--radius-sm);overflow:hidden;background:var(--surface)}.view-toggle button{border:0;border-radius:0;padding:6px 10px}.view-toggle button+button{border-left:1px solid var(--border)}.view-toggle button.active{background:var(--accent);color:#fff}.status-badge{display:inline-flex;align-items:center;margin-left:8px;padding:2px 7px;border-radius:999px;font-size:10px;font-weight:700;line-height:1.35;letter-spacing:.05em;text-transform:uppercase;vertical-align:middle}.room-status{margin-left:0}.status-open,.status-active{background:var(--accent-soft);color:var(--accent-2)}.status-closed,.status-archived{background:var(--neutral-bg);color:var(--neutral)}.status-unknown{background:var(--warning-bg);color:var(--warning)}.thread-icon.status-open,.thread-icon.status-active{background:var(--accent)}.thread-icon.status-closed{background:var(--neutral)}.thread-icon.status-archived{background:var(--neutral)}.outline-item{display:flex;align-items:center;gap:8px}.outline-status{width:7px;height:7px;border-radius:50%;flex-shrink:0}.outline-status.status-open,.outline-status.status-active{background:var(--accent)}.outline-status.status-closed,.outline-status.status-archived{background:var(--neutral)}.outline-status.status-unknown{background:var(--warning)}.outline-title{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}.outline-unread{display:grid;place-items:center;min-width:17px;height:17px;padding:0 4px;border:1px solid #bfdbfe;border-radius:999px;background:#eff6ff;color:var(--accent-2);font-size:10px;font-weight:750;font-variant-numeric:tabular-nums;box-shadow:none}.unread-nav{display:flex;gap:4px}.unread-nav button{padding:6px 9px;font-size:12px}.unread-nav button:disabled{opacity:.4;cursor:not-allowed}.unread-nav button.on{background:var(--accent);color:#fff;border-color:var(--accent)}.search-tags{flex:1;min-width:0;display:flex;flex-wrap:wrap;gap:6px;align-items:center;justify-content:flex-end}.tag-group{display:flex;flex-wrap:wrap;gap:4px;align-items:center}.tag-chip{padding:2px 10px;border:1px solid var(--border);border-radius:999px;background:var(--surface);color:var(--text-2);font-size:11px;cursor:pointer;transition:all .12s}.tag-chip:hover{filter:brightness(.96)}.tag-chip[data-group="type"]{background:#eff6ff;border-color:#bfdbfe;color:#1d4ed8}.tag-chip[data-group="member"]{background:#f0fdf4;border-color:#bbf7d0;color:#15803d}.tag-chip[data-group="status"]{background:#f5f3ff;border-color:#ddd6fe;color:#6d28d9}.tag-chip[data-group="unread"]{background:#fffbeb;border-color:#fde68a;color:#b45309}.tag-chip[data-group="repliesToMe"]{background:#f0fdfa;border-color:#99f6e4;color:#0f766e}.tag-chip[data-group="mentionsMe"]{background:#f0fdfa;border-color:#99f6e4;color:#0f766e}.tag-chip[data-group="type"].on{background:#bfdbfe;border-color:#3b82f6;color:#1e3a8a;font-weight:700}.tag-chip[data-group="member"].on{background:#bbf7d0;border-color:#22c55e;color:#14532d;font-weight:700}.tag-chip[data-group="status"].on{background:#ddd6fe;border-color:#8b5cf6;color:#4c1d95;font-weight:700}.tag-chip[data-group="unread"].on{background:#fde68a;border-color:#f59e0b;color:#78350f;font-weight:700}.tag-chip[data-group="repliesToMe"].on{background:#99f6e4;border-color:#14b8a6;color:#134e4a;font-weight:700}.tag-chip[data-group="mentionsMe"].on{background:#99f6e4;border-color:#14b8a6;color:#134e4a;font-weight:700}.tag-count{color:var(--text-3);font-size:11px;margin-left:4px}.filter-chip{flex-shrink:0;display:inline-flex;align-items:center;gap:4px;padding:6px 12px;border:1px solid var(--border);border-radius:999px;background:var(--surface);color:var(--text-2);font-size:13px;cursor:pointer;transition:all .12s}.filter-chip:hover{background:var(--surface-2);color:var(--text)}.filter-chip.on{background:var(--warning-bg);border-color:var(--warning);color:var(--warning);font-weight:700}.query-hit{box-shadow:inset 3px 0 var(--accent)}.item.unread-selected{background:#fffbeb;box-shadow:inset 3px 0 #f59e0b;border-radius:var(--radius-sm)}.item.query-selected{background:#fffbeb;box-shadow:inset 3px 0 #f59e0b;border-radius:var(--radius-sm)}.query-focus{animation:unread-focus .9s ease-out}@keyframes unread-focus{0%,100%{box-shadow:none}35%{box-shadow:0 0 0 4px #fde68a;border-radius:var(--radius-sm)}}.room-state{display:flex;gap:8px;align-items:flex-start;background:var(--neutral-bg);border:1px solid var(--border);border-radius:var(--radius-sm);padding:10px 14px;margin:0 0 20px;font-size:13px;color:var(--text-2)}.room-state strong{color:var(--neutral);white-space:nowrap}.tree-issue{display:none;margin:8px 0;padding:6px 9px;border-left:3px solid var(--warning);background:var(--warning-bg);color:var(--warning);font-size:12px;border-radius:0 var(--radius-sm) var(--radius-sm) 0}body[data-view="tree"] .tree-issue{display:block}body[data-view="tree"] .thread-body{padding:14px 18px 18px;background:linear-gradient(180deg,#fbfcfe,#f5f8fc)}body[data-view="tree"] .graph-view{--graph-width:72px;position:relative;min-width:0}body[data-view="tree"] .graph-stage{position:relative;min-width:0}body[data-view="tree"] .graph-canvas{position:absolute;left:0;top:0;width:var(--graph-width);height:100%;overflow:visible;pointer-events:none;z-index:0}body[data-view="tree"] .graph-rows{position:relative;z-index:1}body[data-view="tree"] .graph-row{display:grid;grid-template-columns:var(--graph-width) minmax(0,1fr);align-items:stretch}body[data-view="tree"] .graph-row>.item{grid-column:2;margin:0;padding:14px 14px 14px 7px;background:transparent;border-top:none;border-left:none;border-right:none;border-radius:0;box-shadow:none}body[data-view="tree"] .graph-row>.item .item-line{display:none}body[data-view="tree"] .graph-row:hover>.item{background:rgba(219,234,254,.4)}.graph-track{stroke:#e6ebf4}.graph-edge{fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;opacity:.85}.graph-edge-lit{stroke-width:3;opacity:1}.graph-node{stroke:#fff;stroke-width:2}.tree-activity{margin:16px 0 2px;padding:12px 14px;border:1px dashed var(--border);border-radius:var(--radius-sm);background:var(--surface-2)}.tree-activity h3{margin:0 0 4px;font-size:12px;text-transform:uppercase;letter-spacing:.05em;color:var(--text-3)}.tree-activity-note{margin:0 0 8px;font-size:12px;color:var(--text-3)}.tree-activity .item{padding:10px 0 10px 7px}.tree-activity .item:last-child{border-bottom:0}@media(max-width:880px){.layout{flex-direction:column;padding:16px}.sidebar{position:static;width:auto;max-height:none}.search input{width:100%}.appbar-inner{padding:12px 16px}.content{max-width:none}body[data-view="tree"] .thread-body{padding-left:10px;padding-right:10px}}.attachments{display:flex;flex-wrap:wrap;gap:6px;align-items:flex-start;margin:8px 0}.attachments .chips-label{font-size:11px;color:var(--text-3);margin-right:2px;padding-top:4px}.attachment{flex-basis:100%;border:1px solid var(--border-soft);border-radius:var(--radius-sm);background:var(--surface-2);padding:6px 10px}.attachment summary{cursor:pointer;display:flex;gap:8px;align-items:center;font-size:12px;font-weight:600;color:var(--text-2)}.attachment[open]{background:var(--surface)}.attachment[open]>summary{margin-bottom:8px}.attach-name{font-family:var(--font-mono);font-size:12px}.attach-meta{font-size:11px;font-weight:400;color:var(--text-3)}.chip.att{gap:6px;padding:4px 10px}${navigationStyle}</style></head><body><header class="appbar"><div class="appbar-inner"><div class="appbar-top"><h1>${escapeHtml(room.room.title)}</h1><div class="appbar-controls"><div class="search"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg><input id="search" type="text" data-placeholder-en="Search" data-placeholder-zh="\u641C\u7D22" placeholder="Search" autocomplete="off"><button id="search-clear" class="search-clear" type="button" aria-label="Clear search">\xD7</button></div><div class="unread-nav" role="group" aria-label="Unread navigation"><button id="previous-unread" aria-label="Previous unread" data-en="Prev" data-zh="\u4E0A\u4E00\u6761">Prev</button><button id="next-unread" aria-label="Next unread" data-en="Next" data-zh="\u4E0B\u4E00\u6761">Next</button></div><div class="toolbar"><div class="view-toggle" role="group" aria-label="Viewer mode"><button id="view-timeline" class="active" aria-pressed="true" data-en="Timeline" data-zh="\u65F6\u95F4\u7EBF">Timeline</button><button id="view-tree" aria-pressed="false" data-en="Tree" data-zh="\u6811\u72B6">Tree</button><button id="lang-toggle" data-en="\u4E2D\u6587" data-zh="EN">\u4E2D\u6587</button></div></div></div></div><div class="appbar-bottom"><div class="appbar-meta"><div class="meta">${escapeHtml(snapshot.forum.name)} / ${escapeHtml(room.room.slug)} \xB7 ${biHtml("snapshot", "\u5FEB\u7167")} <code>${escapeHtml(snapshot.sourceHead.slice(0, 12))}</code>${sendModeInfo}</div>${bindingInfo}</div><div class="search-tags" id="search-tags" aria-label="Search tags"></div></div></header><div class="layout"><aside class="sidebar"><h3 data-en="Threads" data-zh="\u4E3B\u9898">Threads</h3><div class="outline" id="outline">${threadOutlines}${roomEvents ? `<a class="outline-item" href="#thread-events" data-title="events">${biText("Events", "\u4E8B\u4EF6")}</a>` : ""}</div>${activeMembers ? `<h3 data-en="Members" data-zh="\u6210\u5458">Members</h3><ul class="members-list">${activeMembers}</ul>` : ""}</aside><main class="content"><p class="notice">${biText("Read-only view. Return to your Agent conversation to request corrections; history is never edited here.", "\u53EA\u8BFB\u89C6\u56FE\u3002\u5982\u9700\u7EA0\u6B63\uFF0C\u8BF7\u56DE\u5230 Agent \u4F1A\u8BDD\u63D0\u51FA\uFF1B\u6B64\u5904\u4E0D\u4F1A\u4FEE\u6539\u5386\u53F2\u3002")}</p>${roomArchived}${freshnessNotice}${warnings}${roomEvents}${threads || noThreads}</main></div>${navigationHtml}<script nonce="agent-forum">const searchTagData=${searchTagDataJson};const revision="${escapeHtml(revision)}";let lang=${JSON.stringify(language)};function applyLang(){document.querySelectorAll('.lang-en').forEach(e=>e.style.display=lang==='en'?'':'none');document.querySelectorAll('.lang-zh').forEach(e=>e.style.display=lang==='zh'?'':'none');document.querySelectorAll('[data-en][data-zh]').forEach(e=>e.textContent=lang==='en'?e.dataset.en:e.dataset.zh);document.querySelectorAll('[data-placeholder-en]').forEach(e=>{if(e instanceof HTMLInputElement)e.placeholder=lang==='en'?e.dataset.placeholderEn:e.dataset.placeholderZh;});document.querySelectorAll('[data-copy-en]').forEach(e=>e.dataset.copy=lang==='en'?e.dataset.copyEn:e.dataset.copyZh);}applyLang();${navigationScript}document.getElementById('lang-toggle').addEventListener('click',async()=>{lang=lang==='en'?'zh':'en';applyLang();if(typeof renderNavigation==='function')renderNavigation();redrawReplyGraphs();try{await fetch(location.pathname+'preferences',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({language:lang})})}catch{}});document.querySelectorAll('.copy').forEach(b=>b.addEventListener('click',()=>navigator.clipboard.writeText(b.dataset.copy||'')));
 document.querySelectorAll('.copy').forEach(b=>b.addEventListener('click',()=>navigator.clipboard.writeText(b.dataset.copy||'')));
 const search=document.getElementById('search');
 const outlineItems=Array.from(document.querySelectorAll('.outline-item'));
@@ -18439,7 +18654,7 @@ async function startViewerServer(input) {
 init_publish_policy();
 function sessionPath(paths, id) {
   if (!/^[0-9a-f-]{36}$/u.test(id)) throw new ServiceError("VIEWER_SESSION_NOT_FOUND", "invalid Viewer session ID");
-  return resolve23(paths.viewerDirectory, `${id}.json`);
+  return resolve24(paths.viewerDirectory, `${id}.json`);
 }
 async function isProcessAlive2(pid) {
   if (!Number.isSafeInteger(pid) || pid <= 0) return false;
@@ -18471,7 +18686,7 @@ async function waitForProcessExit(pid, timeoutMs = 5e3) {
 }
 async function readSession(path2) {
   try {
-    const value = JSON.parse(await readFile20(path2, "utf8"));
+    const value = JSON.parse(await readFile21(path2, "utf8"));
     const url = new URL(value.url);
     const validUrl = url.protocol === "http:" && url.hostname === "127.0.0.1" && /^\/session\/[0-9a-f]{32}\/$/u.test(url.pathname);
     return value.formatVersion === 1 && /^[0-9a-f-]{36}$/u.test(value.sessionId) && Number.isSafeInteger(value.pid) && value.pid > 0 && validUrl ? value : void 0;
@@ -18488,7 +18703,7 @@ async function listViewerSessions(paths = createAgentForumPaths()) {
   }
   const sessions = [];
   for (const name of names.filter((name2) => name2.endsWith(".json"))) {
-    const path2 = resolve23(paths.viewerDirectory, name);
+    const path2 = resolve24(paths.viewerDirectory, name);
     const session = await readSession(path2);
     if (session && await isProcessAlive2(session.pid) && await isServerReachable(session.url)) sessions.push(session);
     else await rm12(path2, { force: true });
@@ -18504,7 +18719,7 @@ async function cleanViewerSessions(paths = createAgentForumPaths()) {
   }
   let removed = 0;
   for (const name of names.filter((name2) => name2.endsWith(".json") || name2.endsWith(".ready"))) {
-    const path2 = resolve23(paths.viewerDirectory, name);
+    const path2 = resolve24(paths.viewerDirectory, name);
     const session = name.endsWith(".json") ? await readSession(path2) : void 0;
     if (!session || !await isProcessAlive2(session.pid) || !await isServerReachable(session.url)) {
       await rm12(path2, { force: true });
@@ -18758,7 +18973,7 @@ async function launchViewerInline(input, paths = createAgentForumPaths()) {
 }
 function viewerServerLaunchArgs(entryPath, commandArgs, executablePath = process.execPath) {
   if (!entryPath) throw new ServiceError("VIEWER_START_FAILED", "CLI entry path is unavailable");
-  return resolve23(entryPath) === resolve23(executablePath) ? [...commandArgs] : [entryPath, ...commandArgs];
+  return resolve24(entryPath) === resolve24(executablePath) ? [...commandArgs] : [entryPath, ...commandArgs];
 }
 async function resolveViewerTarget(input, paths) {
   const context = await resolveContext({
@@ -18794,7 +19009,7 @@ async function openViewer(input, paths = createAgentForumPaths()) {
   if (!context.forumAlias) throw new ServiceError("VIEWER_START_FAILED", "resolved forum is unavailable");
   const entryPath = input.entryPath ?? process.argv[1];
   const lock = await acquireForumLock({
-    lockPath: resolve23(paths.locksDirectory, `${context.forumId}-${context.roomId}-viewer.lock`),
+    lockPath: resolve24(paths.locksDirectory, `${context.forumId}-${context.roomId}-viewer.lock`),
     command: "viewer open"
   });
   try {
@@ -18922,7 +19137,7 @@ async function generateViewerHtml(input, paths = createAgentForumPaths()) {
   const refresh = await refreshForumFromRemote(context.forumAlias, paths);
   if (refresh.outcome === "updated") await invalidateDashboard(paths);
   const cached = await getForumSnapshot(context.forumAlias, paths);
-  const output2 = input.output ?? resolve23(paths.viewerDirectory, `${context.roomId}.html`);
+  const output2 = input.output ?? resolve24(paths.viewerDirectory, `${context.roomId}.html`);
   const room = cached.snapshot.rooms.find((item) => item.room.id === context.roomId);
   if (!room) throw new ServiceError("ROOM_NOT_FOUND", `Room not found: ${context.roomId}`);
   await mkdir8(dirname6(output2), { recursive: true });

@@ -245,7 +245,10 @@ async function collectRelevantEntries(
       const detail = await showThread(forumAlias, room.id, thread.id, paths);
       warnings.push(...detail.warnings);
       for (const message of detail.messages) {
-        const compact = message.body.replace(/\s+/gu, " ").trim();
+        const attachmentHint = message.attachments?.length
+          ? ` [附件 ${message.attachments.length}: ${message.attachments.map((item) => item.name).join(", ")}]`
+          : "";
+        const compact = `${message.body.replace(/\s+/gu, " ").trim()}${attachmentHint}`;
         entries.push({
           id: message.id,
           kind: "message",

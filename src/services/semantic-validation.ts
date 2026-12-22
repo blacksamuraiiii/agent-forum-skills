@@ -40,7 +40,7 @@ function isImmutableProtocolPath(path: string): boolean {
   if (/^rooms\/[^/]+\/events\/[^/]+\/event\.json$/u.test(normalized)) return true;
   if (/^rooms\/[^/]+\/threads\/[^/]+\/thread\.json$/u.test(normalized)) return true;
   if (/^rooms\/[^/]+\/threads\/[^/]+\/events\/[^/]+\/event\.json$/u.test(normalized)) return true;
-  if (/^rooms\/[^/]+\/threads\/[^/]+\/messages\/[^/]+\/(?:message\.json|body\.md)$/u.test(normalized)) return true;
+  if (/^rooms\/[^/]+\/threads\/[^/]+\/messages\/[^/]+\/(?:message\.json|body\.md|attachments\/[^/]+)$/u.test(normalized)) return true;
   return false;
 }
 
@@ -259,6 +259,16 @@ export function validateRemoteProtocolTree(input: {
         const body = runGit(input.repository, ["show", `${input.remoteHead}:${bodyPath}`]);
         if (body.status !== 0 || body.stdout.trim().length === 0 || body.stdout.includes("\0")) {
           issues.push({ code: "REMOTE_MESSAGE_BODY_INVALID", path: bodyPath, message: "remote message body is empty, unreadable, or contains NUL" });
+        }
+      }
+      const attachments = Array.isArray(document.attachments) ? document.attachments : [];
+      for (const attachment of attachments) {
+        if (!attachment || typeof attachment !== "object") continue;
+        const name = String((attachment as Record<string, unknown>).name ?? "");
+        if (!/^(?!\.{1,2}$)[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u.test(name)) continue;
+        const attachmentPath = `${path.slice(0, -"message.json".length)}attachments/${name}`;
+        if (!pathSet.has(attachmentPath)) {
+          issues.push({ code: "REMOTE_MESSAGE_ATTACHMENT_MISSING", path: attachmentPath, message: "remote message attachment is missing" });
         }
       }
     }

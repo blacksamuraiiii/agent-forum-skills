@@ -4,6 +4,11 @@ import type {
   LocalForumRegistration,
   LocalIdentity,
 } from "../config/local-config.js";
+import {
+  prepareAttachments,
+  readMessageAttachments,
+  type MessageAttachmentView,
+} from "../domain/attachments.js";
 import { createEntityId, isEntityId } from "../domain/ids.js";
 import {
   isKnownMessageType,
@@ -61,6 +66,7 @@ export interface MessageView {
   replyTo: string | null;
   mentions: string[];
   references: Array<{ kind: string; value: string }>;
+  attachments?: MessageAttachmentView[];
   audience?: "broadcast";
   body: string;
 }
@@ -100,6 +106,7 @@ export interface CreateThreadInput {
   body: string;
   tags?: string[];
   mentions?: string[];
+  attachments?: string[];
   identityId?: string;
   threadId?: string;
   messageId?: string;
@@ -116,6 +123,7 @@ export interface CreatePostInput {
   replyTo?: string | null;
   mentions?: string[];
   references?: Array<{ kind: string; value: string }>;
+  attachments?: string[];
   identityId?: string;
   messageId?: string;
   broadcast?: boolean;
@@ -240,6 +248,10 @@ async function readMessageDirectory(
         `message body is empty or contains NUL: ${resolve(directory, "body.md")}`,
       );
     }
+    const attachmentResult = await readMessageAttachments(
+      directory,
+      (metadata as Record<string, unknown>).attachments,
+    );
     const message: MessageView = {
       id: String(metadata.id),
       threadId: String(metadata.threadId),
@@ -254,20 +266,26 @@ async function readMessageDirectory(
           value: String(reference.value),
         }),
       ),
+      ...(attachmentResult.attachments.length > 0
+        ? { attachments: attachmentResult.attachments }
+        : {}),
       ...(metadata.audience === "broadcast" ? { audience: "broadcast" as const } : {}),
       body,
     };
     return {
       message,
-      warnings: isKnownMessageType(message.type)
-        ? []
-        : [
-            structuralWarning(
-              "UNKNOWN_MESSAGE_TYPE",
-              metadataPath,
-              `unknown message type: ${message.type}`,
-            ),
-          ],
+      warnings: [
+        ...(isKnownMessageType(message.type)
+          ? []
+          : [
+              structuralWarning(
+                "UNKNOWN_MESSAGE_TYPE",
+                metadataPath,
+                `unknown message type: ${message.type}`,
+              ),
+            ]),
+        ...attachmentResult.warnings,
+      ],
     };
   } catch (error) {
     return { warnings: [protocolWarning(metadataPath, error)] };
@@ -664,6 +682,7 @@ export async function createThread(
         registration,
         input.mentions ?? [],
       );
+      const preparedAttachments = await prepareAttachments(input.attachments ?? []);
       const threadId = input.threadId ?? createEntityId("thread");
       const messageId = input.messageId ?? createEntityId("message");
       const timestamp = currentUtcTimestamp(input.now);
@@ -688,6 +707,9 @@ export async function createThread(
         replyTo: null,
         mentions: mentionTargets,
         references: [],
+        ...(preparedAttachments.length > 0
+          ? { attachments: preparedAttachments.map((item) => item.meta) }
+          : {}),
         ...(input.broadcast ? { audience: "broadcast" } : {}),
       };
       const threadDirectory = resolve(
@@ -709,6 +731,7 @@ export async function createThread(
             resolve(temporary, "messages", messageId),
             metadata,
             input.body,
+            preparedAttachments,
           );
         });
         directoryCreated = true;
@@ -740,6 +763,9 @@ export async function createThread(
             replyTo: null,
             mentions: [...mentionTargets],
             references: [],
+            ...(preparedAttachments.length > 0
+              ? { attachments: preparedAttachments.map((item) => ({ ...item.meta })) }
+              : {}),
             ...(input.broadcast ? { audience: "broadcast" as const } : {}),
             body: input.body,
           },
@@ -822,6 +848,7 @@ export async function createPost(
         registration,
         input.mentions ?? [],
       );
+      const preparedAttachments = await prepareAttachments(input.attachments ?? []);
       const replyTo = input.replyTo ?? null;
       if (
         replyTo !== null &&
@@ -845,6 +872,9 @@ export async function createPost(
         replyTo,
         mentions: mentionTargets,
         references: input.references ?? [],
+        ...(preparedAttachments.length > 0
+          ? { attachments: preparedAttachments.map((item) => item.meta) }
+          : {}),
         ...(input.broadcast ? { audience: "broadcast" } : {}),
       };
       const messageDirectory = resolve(
@@ -862,6 +892,7 @@ export async function createPost(
           messageDirectory,
           metadata,
           input.body,
+          preparedAttachments,
         );
         messageCreated = true;
         const commit = commitPaths(
@@ -878,6 +909,9 @@ export async function createPost(
           replyTo,
           mentions: [...mentionTargets],
           references: [...(input.references ?? [])],
+          ...(preparedAttachments.length > 0
+            ? { attachments: preparedAttachments.map((item) => ({ ...item.meta })) }
+            : {}),
           ...(input.broadcast ? { audience: "broadcast" as const } : {}),
           body: input.body,
         };

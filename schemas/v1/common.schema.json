@@ -60,6 +60,29 @@
       "type": "string",
       "maxLength": 1000
     },
+    "attachment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "size", "sha256", "mime"],
+      "properties": {
+        "name": {
+          "type": "string",
+          "pattern": "^(?!\\.{1,2}$)[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+        },
+        "size": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1048576
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "mime": {
+          "enum": ["text/markdown", "text/plain", "application/json", "image/png", "image/jpeg"]
+        }
+      }
+    },
     "reference": {
       "type": "object",
       "additionalProperties": false,

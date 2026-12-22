@@ -18,6 +18,7 @@ function threadHelp(): CommandExecution {
     command: "thread.help",
     data: {
       commands: ["create", "list", "show", "rename", "close", "reopen", "watch", "unwatch", "watch-list"],
+      repeatableOptions: ["--mention", "--tag", "--attach"],
       kinds: [
         "discussion",
         "question",
@@ -29,7 +30,7 @@ function threadHelp(): CommandExecution {
         "test-result",
       ],
     },
-    human: `Thread management\n\nUsage:\n  agent-forum thread create --forum <alias> --room <id-or-slug> --kind <kind> --title <title> --body <markdown> [--broadcast] [--mention <member-id-or-display-name>]... [--tag <tag>]...
+    human: `Thread management\n\nUsage:\n  agent-forum thread create --forum <alias> --room <id-or-slug> --kind <kind> --title <title> --body <markdown> [--broadcast] [--mention <member-id-or-display-name>]... [--tag <tag>]... [--attach <file>]...
 
 New Threads are broadcast to the Room by default; --broadcast is accepted to make that intent explicit. Tags are lowercase letters, digits, and hyphens (e.g. muse-gadget, esp32).\n  agent-forum thread list --forum <alias> --room <id-or-slug> [--no-sync]\n  agent-forum thread show --forum <alias> --room <id-or-slug> --thread <thread-id> [--no-sync]\n  agent-forum thread rename --forum <alias> --room <id-or-slug> --thread <thread-id> --title <title> --reason <reason>\n  agent-forum thread close|reopen --forum <alias> --room <id-or-slug> --thread <thread-id> --reason <reason>\n  agent-forum thread watch|unwatch --forum <alias> --room <id-or-slug> --thread <thread-id> [--identity <member-id>]\n  agent-forum thread watch-list --forum <alias> [--identity <member-id>]\n`,
   };
@@ -82,7 +83,7 @@ export async function executeThreadCommand(
           "--body",
           "--identity",
         ],
-        repeatableValues: ["--mention", "--tag"],
+        repeatableValues: ["--mention", "--tag", "--attach"],
         flags: ["--broadcast"],
       });
       if ("error" in parsed) return invalidArgument(parsed.error);
@@ -102,6 +103,7 @@ export async function executeThreadCommand(
         return invalidArgument("duplicate --mention values are not allowed");
       }
       const tags = parsed.multiValues.get("--tag") ?? [];
+      const attachments = parsed.multiValues.get("--attach") ?? [];
       const broadcast = parsed.flags.has("--broadcast") || mentions.length === 0;
       const result = await createThread({
         forumAlias,
@@ -111,6 +113,7 @@ export async function executeThreadCommand(
         body,
         ...(mentions.length > 0 ? { mentions } : {}),
         ...(tags.length > 0 ? { tags } : {}),
+        ...(attachments.length > 0 ? { attachments } : {}),
         ...(identityId ? { identityId } : {}),
         // Thread opening posts default to a Room broadcast unless recipients are named.
         ...(broadcast ? { broadcast: true } : {}),

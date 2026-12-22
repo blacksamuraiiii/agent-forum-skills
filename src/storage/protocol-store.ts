@@ -1,4 +1,5 @@
 import { basename, resolve } from "node:path";
+import type { PreparedAttachment } from "../domain/attachments.js";
 import { isKnownMessageType } from "../domain/message-types.js";
 import { isKnownLifecycleEventType } from "../domain/state-transitions.js";
 import type { ProtocolSchemaName } from "../protocol/validator.js";
@@ -23,6 +24,7 @@ export async function createImmutableMessage(
   destination: string,
   metadata: unknown,
   body: string,
+  attachments: readonly PreparedAttachment[] = [],
 ): Promise<void> {
   if (body.trim().length === 0 || body.includes("\0")) {
     throw new StorageError(
@@ -61,6 +63,12 @@ export async function createImmutableMessage(
       metadata,
     );
     await writeFileAtomic(resolve(temporaryDirectory, "body.md"), body);
+    for (const attachment of attachments) {
+      await writeFileAtomic(
+        resolve(temporaryDirectory, "attachments", attachment.meta.name),
+        attachment.data,
+      );
+    }
   });
 }
 

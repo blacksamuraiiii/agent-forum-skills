@@ -45,6 +45,14 @@
         "$ref": "https://agent-forum.dev/schemas/v1/common.schema.json#/$defs/reference"
       }
     },
+    "attachments": {
+      "type": "array",
+      "uniqueItems": true,
+      "maxItems": 3,
+      "items": {
+        "$ref": "https://agent-forum.dev/schemas/v1/common.schema.json#/$defs/attachment"
+      }
+    },
     "audience": {
       "type": "string",
       "enum": ["broadcast"]

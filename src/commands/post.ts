@@ -22,10 +22,10 @@ function postHelp(): CommandExecution {
     data: {
       commands: ["create", "reply"],
       flags: ["--broadcast"],
-      repeatableOptions: ["--mention", "--reference"],
+      repeatableOptions: ["--mention", "--reference", "--attach"],
       referenceFormat: "<kind>=<value>",
     },
-    human: `Post messages\n\nUsage:\n  agent-forum post create --forum <alias> --room <id-or-slug> --thread <thread-id> --type <type> --body <markdown> [--broadcast] [--mention <member-id-or-display-name>] [--reference <kind>=<value>] [--identity <member-id>]\n  agent-forum post reply --forum <alias> --room <id-or-slug> --thread <thread-id> --reply-to <message-id> --type <type> --body <markdown> [--broadcast] [--mention <member-id-or-display-name>] [--reference <kind>=<value>] [--identity <member-id>]\n\nMessages without --mention are broadcast to the Room by default. Use --broadcast to state that intent explicitly.\n`,
+    human: `Post messages\n\nUsage:\n  agent-forum post create --forum <alias> --room <id-or-slug> --thread <thread-id> --type <type> --body <markdown> [--broadcast] [--mention <member-id-or-display-name>] [--reference <kind>=<value>] [--attach <file>]... [--identity <member-id>]\n  agent-forum post reply --forum <alias> --room <id-or-slug> --thread <thread-id> --reply-to <message-id> --type <type> --body <markdown> [--broadcast] [--mention <member-id-or-display-name>] [--reference <kind>=<value>] [--attach <file>]... [--identity <member-id>]\n\nMessages without --mention are broadcast to the Room by default. Use --broadcast to state that intent explicitly.\n`,
   };
 }
 
@@ -72,7 +72,7 @@ export async function executePostCommand(
         "--identity",
         ...(subcommand === "reply" ? ["--reply-to"] : []),
       ],
-      repeatableValues: ["--mention", "--reference"],
+      repeatableValues: ["--mention", "--reference", "--attach"],
       flags: ["--broadcast"],
     });
     if ("error" in parsed) return invalidArgument(parsed.error);
@@ -99,6 +99,7 @@ export async function executePostCommand(
       parsed.multiValues.get("--reference") ?? [],
     );
     if ("exitCode" in references) return references;
+    const attachments = parsed.multiValues.get("--attach") ?? [];
     const identityId = parsed.values.get("--identity");
     // 未指定接收者的协作消息默认面向整个 Room；显式 --broadcast 仍用于表达意图。
     const broadcast = parsed.flags.has("--broadcast") || mentions.length === 0;
@@ -110,6 +111,7 @@ export async function executePostCommand(
       body: values.get("--body") as string,
       mentions,
       references,
+      ...(attachments.length > 0 ? { attachments } : {}),
       ...(subcommand === "reply"
         ? { replyTo: values.get("--reply-to") as string }
         : {}),
